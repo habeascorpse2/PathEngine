@@ -165,12 +165,13 @@ pub struct FrameUniforms {
     pub history_flags: [u32; 4],
 }
 
-/// 16-byte uniform buffer specifying the current À-Trous wavelet step size.
+/// 16-byte uniform buffer specifying the current À-Trous wavelet step size and pass index.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct AtrousParams {
     pub step_size: u32,
-    pub _pad: [u32; 3],
+    pub iter_idx: u32,
+    pub _pad: [u32; 2],
 }
 
 /// 16-byte uniform buffer identifying the selected entity for Editor Raster highlight.

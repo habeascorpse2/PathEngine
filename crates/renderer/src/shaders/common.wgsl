@@ -84,7 +84,7 @@ struct PrimaryHit {
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var<storage, read> vertices: array<GpuVertex>;
 @group(0) @binding(2) var<storage, read> tri_indices: array<u32>;
-@group(0) @binding(3) var<storage, read> blas_nodes: array<GpuBvhNode>;
+@group(0) @binding(3) var<storage, read> blas_data: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> tlas_nodes: array<GpuBvhNode>;
 @group(0) @binding(5) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(6) var<storage, read> materials: array<GpuMaterial>;
@@ -192,9 +192,7 @@ fn ray_aabb(origin: vec3<f32>, inv_dir: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f
     return select(1e30, enter, enter <= exit);
 }
 
-fn ray_triangle(origin: vec3<f32>, dir: vec3<f32>, v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>, max_t: f32) -> vec3<f32> {
-    let e1 = v1 - v0;
-    let e2 = v2 - v0;
+fn ray_triangle_pre(origin: vec3<f32>, dir: vec3<f32>, v0: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, max_t: f32) -> vec3<f32> {
     let pvec = cross(dir, e2);
     let det = dot(e1, pvec);
     if (abs(det) < 1e-8) {
@@ -243,12 +241,18 @@ fn sample_atlas(tex_idx: i32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(atlas_tex, atlas_sampler, atlas_uv, 0.0);
 }
 
-fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInfo {
-    var hit: HitInfo;
-    hit.t = -1.0;
+struct RawBvhHit {
+    t: f32,
+    u_bary: f32,
+    v_bary: f32,
+    inst_idx: u32,
+    tri_id: u32,
+};
 
-    if (u.counts.w == 0u || u.counts.x == 0u) {
-        return hit;
+fn trace_bvh_raw(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32, any_hit: bool, out_hit: ptr<function, RawBvhHit>) -> bool {
+    (*out_hit).t = -1.0;
+    if (u.counts.w == 0u || u.counts.x == 0u || max_t_in <= 1e-4) {
+        return false;
     }
 
     var best_t = max_t_in;
@@ -259,116 +263,162 @@ fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInf
     var found = false;
 
     let inv_dir = safe_inv_dir(dir);
-    var tlas_stack: array<u32, 32>;
+    var tlas_stack: array<u32, 16>;
     var tlas_sp = 0u;
 
     let root = tlas_nodes[0];
     if (ray_aabb(origin, inv_dir, root.min_left.xyz, root.max_count.xyz, best_t) < 1e29) {
-        tlas_stack[0] = 0u;
-        tlas_sp = 1u;
-    }
+        var t_cur = 0u;
+        loop {
+            let t_node = tlas_nodes[t_cur];
+            let t_left = bitcast<u32>(t_node.min_left.w);
+            let t_count = bitcast<u32>(t_node.max_count.w);
 
-    while (tlas_sp > 0u) {
-        tlas_sp = tlas_sp - 1u;
-        let t_node = tlas_nodes[tlas_stack[tlas_sp]];
-        let t_left = bitcast<u32>(t_node.min_left.w);
-        let t_count = bitcast<u32>(t_node.max_count.w);
+            if (t_count > 0u) {
+                for (var ii = 0u; ii < t_count; ii = ii + 1u) {
+                    let inst_idx = t_left + ii;
+                    if (any_hit && instances[inst_idx].meta2.y == 0u) {
+                        continue;
+                    }
+                    let w2l = instances[inst_idx].world_to_local;
+                    let lo = (w2l * vec4<f32>(origin, 1.0)).xyz;
+                    let ld = (w2l * vec4<f32>(dir, 0.0)).xyz;
+                    let l_inv = safe_inv_dir(ld);
 
-        if (t_count > 0u) {
-            for (var ii = 0u; ii < t_count; ii = ii + 1u) {
-                let inst_idx = t_left + ii;
-                let inst = instances[inst_idx];
-                let lo = (inst.world_to_local * vec4<f32>(origin, 1.0)).xyz;
-                let ld = (inst.world_to_local * vec4<f32>(dir, 0.0)).xyz;
-                let l_inv = safe_inv_dir(ld);
+                    let meta0 = instances[inst_idx].meta0;
+                    let blas_off = meta0.x * 2u;
+                    let tri_off = meta0.y;
+                    let btri_base = instances[inst_idx].meta2.w;
 
-                let blas_off = inst.meta0.x;
-                let tri_off = inst.meta0.y;
+                    let br_min = blas_data[blas_off];
+                    let br_max = blas_data[blas_off + 1u];
+                    if (ray_aabb(lo, l_inv, br_min.xyz, br_max.xyz, best_t) < 1e29) {
+                        var blas_stack: array<u32, 24>;
+                        var blas_sp = 0u;
+                        var b_cur = 0u;
+                        loop {
+                            let bn_min = blas_data[blas_off + b_cur * 2u];
+                            let bn_max = blas_data[blas_off + b_cur * 2u + 1u];
+                            let b_left = bitcast<u32>(bn_min.w);
+                            let b_count = bitcast<u32>(bn_max.w);
 
-                var blas_stack: array<u32, 48>;
-                var blas_sp = 0u;
-                let broot = blas_nodes[blas_off];
-                if (ray_aabb(lo, l_inv, broot.min_left.xyz, broot.max_count.xyz, best_t) < 1e29) {
-                    blas_stack[0] = 0u;
-                    blas_sp = 1u;
-                }
-
-                while (blas_sp > 0u) {
-                    blas_sp = blas_sp - 1u;
-                    let b_node = blas_nodes[blas_off + blas_stack[blas_sp]];
-                    let b_left = bitcast<u32>(b_node.min_left.w);
-                    let b_count = bitcast<u32>(b_node.max_count.w);
-
-                    if (b_count > 0u) {
-                        for (var ti = 0u; ti < b_count; ti = ti + 1u) {
-                            let tri_id = tri_off + b_left + ti;
-                            let base = tri_id * 3u;
-                            let v0 = vertices[tri_indices[base]].pos_u.xyz;
-                            let v1 = vertices[tri_indices[base + 1u]].pos_u.xyz;
-                            let v2 = vertices[tri_indices[base + 2u]].pos_u.xyz;
-                            let res = ray_triangle(lo, ld, v0, v1, v2, best_t);
-                            if (res.x > 0.0) {
-                                best_t = res.x;
-                                best_u = res.y;
-                                best_v = res.z;
-                                best_inst = inst_idx;
-                                best_tri = tri_id;
-                                found = true;
-                            }
-                        }
-                    } else {
-                        let lc = b_left;
-                        let rc = b_left + 1u;
-                        let dl = ray_aabb(lo, l_inv, blas_nodes[blas_off + lc].min_left.xyz, blas_nodes[blas_off + lc].max_count.xyz, best_t);
-                        let dr = ray_aabb(lo, l_inv, blas_nodes[blas_off + rc].min_left.xyz, blas_nodes[blas_off + rc].max_count.xyz, best_t);
-                        if (dl < 1e29 && dr < 1e29) {
-                            if (dl < dr) {
-                                blas_stack[blas_sp] = rc;
-                                blas_stack[blas_sp + 1u] = lc;
+                            if (b_count > 0u) {
+                                for (var ti = 0u; ti < b_count; ti = ti + 1u) {
+                                    let local_tri = b_left + ti;
+                                    let tb = btri_base + local_tri * 3u;
+                                    let v0 = blas_data[tb].xyz;
+                                    let e1 = blas_data[tb + 1u].xyz;
+                                    let e2 = blas_data[tb + 2u].xyz;
+                                    let res = ray_triangle_pre(lo, ld, v0, e1, e2, best_t);
+                                    if (res.x > 0.0) {
+                                        if (any_hit) {
+                                            return true;
+                                        }
+                                        best_t = res.x;
+                                        best_u = res.y;
+                                        best_v = res.z;
+                                        best_inst = inst_idx;
+                                        best_tri = tri_off + local_tri;
+                                        found = true;
+                                    }
+                                }
+                                if (blas_sp == 0u) { break; }
+                                blas_sp = blas_sp - 1u;
+                                b_cur = blas_stack[blas_sp];
                             } else {
-                                blas_stack[blas_sp] = lc;
-                                blas_stack[blas_sp + 1u] = rc;
+                                let lc = b_left;
+                                let rc = b_left + 1u;
+                                let nl_min = blas_data[blas_off + lc * 2u];
+                                let nl_max = blas_data[blas_off + lc * 2u + 1u];
+                                let nr_min = blas_data[blas_off + rc * 2u];
+                                let nr_max = blas_data[blas_off + rc * 2u + 1u];
+                                let dl = ray_aabb(lo, l_inv, nl_min.xyz, nl_max.xyz, best_t);
+                                let dr = ray_aabb(lo, l_inv, nr_min.xyz, nr_max.xyz, best_t);
+                                let hit_l = dl < 1e29;
+                                let hit_r = dr < 1e29;
+                                if (hit_l && hit_r) {
+                                    let c_near = select(rc, lc, dl < dr);
+                                    let c_far = select(lc, rc, dl < dr);
+                                    if (blas_sp < 24u) {
+                                        blas_stack[blas_sp] = c_far;
+                                        blas_sp = blas_sp + 1u;
+                                    }
+                                    b_cur = c_near;
+                                } else if (hit_l) {
+                                    b_cur = lc;
+                                } else if (hit_r) {
+                                    b_cur = rc;
+                                } else {
+                                    if (blas_sp == 0u) { break; }
+                                    blas_sp = blas_sp - 1u;
+                                    b_cur = blas_stack[blas_sp];
+                                }
                             }
-                            blas_sp = blas_sp + 2u;
-                        } else if (dl < 1e29) {
-                            blas_stack[blas_sp] = lc;
-                            blas_sp = blas_sp + 1u;
-                        } else if (dr < 1e29) {
-                            blas_stack[blas_sp] = rc;
-                            blas_sp = blas_sp + 1u;
                         }
                     }
                 }
-            }
-        } else {
-            let lc = t_left;
-            let rc = t_left + 1u;
-            let dl = ray_aabb(origin, inv_dir, tlas_nodes[lc].min_left.xyz, tlas_nodes[lc].max_count.xyz, best_t);
-            let dr = ray_aabb(origin, inv_dir, tlas_nodes[rc].min_left.xyz, tlas_nodes[rc].max_count.xyz, best_t);
-            if (dl < 1e29 && dr < 1e29) {
-                if (dl < dr) {
-                    tlas_stack[tlas_sp] = rc;
-                    tlas_stack[tlas_sp + 1u] = lc;
+                if (tlas_sp == 0u) { break; }
+                tlas_sp = tlas_sp - 1u;
+                t_cur = tlas_stack[tlas_sp];
+            } else {
+                let lc = t_left;
+                let rc = t_left + 1u;
+                let nl = tlas_nodes[lc];
+                let nr = tlas_nodes[rc];
+                let dl = ray_aabb(origin, inv_dir, nl.min_left.xyz, nl.max_count.xyz, best_t);
+                let dr = ray_aabb(origin, inv_dir, nr.min_left.xyz, nr.max_count.xyz, best_t);
+                let hit_l = dl < 1e29;
+                let hit_r = dr < 1e29;
+                if (hit_l && hit_r) {
+                    let c_near = select(rc, lc, dl < dr);
+                    let c_far = select(lc, rc, dl < dr);
+                    if (tlas_sp < 16u) {
+                        tlas_stack[tlas_sp] = c_far;
+                        tlas_sp = tlas_sp + 1u;
+                    }
+                    t_cur = c_near;
+                } else if (hit_l) {
+                    t_cur = lc;
+                } else if (hit_r) {
+                    t_cur = rc;
                 } else {
-                    tlas_stack[tlas_sp] = lc;
-                    tlas_stack[tlas_sp + 1u] = rc;
+                    if (tlas_sp == 0u) { break; }
+                    tlas_sp = tlas_sp - 1u;
+                    t_cur = tlas_stack[tlas_sp];
                 }
-                tlas_sp = tlas_sp + 2u;
-            } else if (dl < 1e29) {
-                tlas_stack[tlas_sp] = lc;
-                tlas_sp = tlas_sp + 1u;
-            } else if (dr < 1e29) {
-                tlas_stack[tlas_sp] = rc;
-                tlas_sp = tlas_sp + 1u;
             }
         }
     }
 
     if (!found) {
+        return false;
+    }
+    (*out_hit).t = best_t;
+    (*out_hit).u_bary = best_u;
+    (*out_hit).v_bary = best_v;
+    (*out_hit).inst_idx = best_inst;
+    (*out_hit).tri_id = best_tri;
+    return true;
+}
+
+fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInfo {
+    var hit: HitInfo;
+    hit.t = -1.0;
+
+    var raw: RawBvhHit;
+    if (!trace_bvh_raw(origin, dir, max_t_in, false, &raw)) {
         return hit;
     }
 
-    let inst = instances[best_inst];
+    let best_t = raw.t;
+    let best_u = raw.u_bary;
+    let best_v = raw.v_bary;
+    let best_inst = raw.inst_idx;
+    let best_tri = raw.tri_id;
+
+    let l2w = instances[best_inst].local_to_world;
+    let nmat = instances[best_inst].normal_matrix;
+    let mat_id = instances[best_inst].meta0.z;
     let base = best_tri * 3u;
     let gv0 = vertices[tri_indices[base]];
     let gv1 = vertices[tri_indices[base + 1u]];
@@ -383,14 +433,13 @@ fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInf
            + vec2<f32>(gv1.pos_u.w, gv1.norm_v.w) * best_u
            + vec2<f32>(gv2.pos_u.w, gv2.norm_v.w) * best_v;
 
-    let world_pos = (inst.local_to_world * vec4<f32>(local_pos, 1.0)).xyz;
-    var geom_n = safe_normalize((inst.normal_matrix * vec4<f32>(local_face_n, 0.0)).xyz, vec3<f32>(0.0, 1.0, 0.0));
-    var shad_n = safe_normalize((inst.normal_matrix * vec4<f32>(local_shad_n, 0.0)).xyz, geom_n);
-    var world_t = safe_normalize((inst.local_to_world * vec4<f32>(local_t, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
+    let world_pos = (l2w * vec4<f32>(local_pos, 1.0)).xyz;
+    var geom_n = safe_normalize((nmat * vec4<f32>(local_face_n, 0.0)).xyz, vec3<f32>(0.0, 1.0, 0.0));
+    var shad_n = safe_normalize((nmat * vec4<f32>(local_shad_n, 0.0)).xyz, geom_n);
+    var world_t = safe_normalize((l2w * vec4<f32>(local_t, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
     world_t = safe_normalize(world_t - shad_n * dot(shad_n, world_t), build_onb(shad_n)[0]);
 
     let front = select(0u, 1u, dot(dir, geom_n) < 0.0);
-    let mat_id = inst.meta0.z;
     let mat = materials[mat_id];
     if (mat.tex_indices.y >= 0) {
         let ts_n = sample_atlas(mat.tex_indices.y, uv).xyz * 2.0 - vec3<f32>(1.0);
@@ -422,94 +471,8 @@ fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInf
 
 // Returns true if occluded before max_t_in.
 fn trace_shadow_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> bool {
-    if (u.counts.w == 0u || u.counts.x == 0u || max_t_in <= 1e-4) {
-        return false;
-    }
-
-    let inv_dir = safe_inv_dir(dir);
-    var tlas_stack: array<u32, 32>;
-    var tlas_sp = 0u;
-    let root = tlas_nodes[0];
-    if (ray_aabb(origin, inv_dir, root.min_left.xyz, root.max_count.xyz, max_t_in) < 1e29) {
-        tlas_stack[0] = 0u;
-        tlas_sp = 1u;
-    }
-
-    while (tlas_sp > 0u) {
-        tlas_sp = tlas_sp - 1u;
-        let t_node = tlas_nodes[tlas_stack[tlas_sp]];
-        let t_left = bitcast<u32>(t_node.min_left.w);
-        let t_count = bitcast<u32>(t_node.max_count.w);
-
-        if (t_count > 0u) {
-            for (var ii = 0u; ii < t_count; ii = ii + 1u) {
-                let inst = instances[t_left + ii];
-                if (inst.meta2.y == 0u) {
-                    continue;
-                }
-                let lo = (inst.world_to_local * vec4<f32>(origin, 1.0)).xyz;
-                let ld = (inst.world_to_local * vec4<f32>(dir, 0.0)).xyz;
-                let l_inv = safe_inv_dir(ld);
-                let blas_off = inst.meta0.x;
-                let tri_off = inst.meta0.y;
-
-                var blas_stack: array<u32, 48>;
-                var blas_sp = 0u;
-                let broot = blas_nodes[blas_off];
-                if (ray_aabb(lo, l_inv, broot.min_left.xyz, broot.max_count.xyz, max_t_in) < 1e29) {
-                    blas_stack[0] = 0u;
-                    blas_sp = 1u;
-                }
-
-                while (blas_sp > 0u) {
-                    blas_sp = blas_sp - 1u;
-                    let b_node = blas_nodes[blas_off + blas_stack[blas_sp]];
-                    let b_left = bitcast<u32>(b_node.min_left.w);
-                    let b_count = bitcast<u32>(b_node.max_count.w);
-
-                    if (b_count > 0u) {
-                        for (var ti = 0u; ti < b_count; ti = ti + 1u) {
-                            let base = (tri_off + b_left + ti) * 3u;
-                            let v0 = vertices[tri_indices[base]].pos_u.xyz;
-                            let v1 = vertices[tri_indices[base + 1u]].pos_u.xyz;
-                            let v2 = vertices[tri_indices[base + 2u]].pos_u.xyz;
-                            let res = ray_triangle(lo, ld, v0, v1, v2, max_t_in);
-                            if (res.x > 0.0) {
-                                return true;
-                            }
-                        }
-                    } else {
-                        let lc = b_left;
-                        let rc = b_left + 1u;
-                        let dl = ray_aabb(lo, l_inv, blas_nodes[blas_off + lc].min_left.xyz, blas_nodes[blas_off + lc].max_count.xyz, max_t_in);
-                        let dr = ray_aabb(lo, l_inv, blas_nodes[blas_off + rc].min_left.xyz, blas_nodes[blas_off + rc].max_count.xyz, max_t_in);
-                        if (dl < 1e29) {
-                            blas_stack[blas_sp] = lc;
-                            blas_sp = blas_sp + 1u;
-                        }
-                        if (dr < 1e29) {
-                            blas_stack[blas_sp] = rc;
-                            blas_sp = blas_sp + 1u;
-                        }
-                    }
-                }
-            }
-        } else {
-            let lc = t_left;
-            let rc = t_left + 1u;
-            let dl = ray_aabb(origin, inv_dir, tlas_nodes[lc].min_left.xyz, tlas_nodes[lc].max_count.xyz, max_t_in);
-            let dr = ray_aabb(origin, inv_dir, tlas_nodes[rc].min_left.xyz, tlas_nodes[rc].max_count.xyz, max_t_in);
-            if (dl < 1e29) {
-                tlas_stack[tlas_sp] = lc;
-                tlas_sp = tlas_sp + 1u;
-            }
-            if (dr < 1e29) {
-                tlas_stack[tlas_sp] = rc;
-                tlas_sp = tlas_sp + 1u;
-            }
-        }
-    }
-    return false;
+    var raw: RawBvhHit;
+    return trace_bvh_raw(origin, dir, max_t_in, true, &raw);
 }
 
 // -----------------------------------------------------------------------------

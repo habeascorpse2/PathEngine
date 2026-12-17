@@ -616,7 +616,6 @@ impl OptixDenoiserBackend {
         let w = self.width as usize;
         let h = self.height as usize;
         let bpr = self.padded_bpr as usize;
-        self.cam_normals_scratch.fill(0);
         for row in 0..h {
             let row_off = row * bpr;
             let src_row = &normal_bytes[row_off..row_off + w * 16];

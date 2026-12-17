@@ -141,31 +141,28 @@ fn make_shading_frame(n_eff: vec3<f32>, tangent_hint: vec3<f32>) -> mat3x3<f32> 
     return mat3x3<f32>(t, b, n_eff);
 }
 
-fn eval_disney_bsdf(
+fn eval_disney_bsdf_local(
     mat: UnpackedMaterial,
-    n_shad: vec3<f32>,
-    tangent: vec3<f32>,
+    n_eff: vec3<f32>,
+    frame: mat3x3<f32>,
     wo: vec3<f32>,
     wi: vec3<f32>,
-    front_face: bool
+    wo_l: vec3<f32>,
+    probs: vec4<f32>,
+    alphas: vec2<f32>,
+    eta: f32
 ) -> BsdfEval {
     var res: BsdfEval;
     res.f = vec3<f32>(0.0);
     res.pdf = 0.0;
 
-    let n_eff = select(-n_shad, n_shad, dot(n_shad, wo) >= 0.0);
     let n_dot_o = dot(n_eff, wo);
     let n_dot_i = dot(n_eff, wi);
     if (n_dot_o <= 1e-5) {
         return res;
     }
 
-    let frame = make_shading_frame(n_eff, tangent);
-    let wo_l = vec3<f32>(dot(wo, frame[0]), dot(wo, frame[1]), dot(wo, frame[2]));
     let wi_l = vec3<f32>(dot(wi, frame[0]), dot(wi, frame[1]), dot(wi, frame[2]));
-    let probs = disney_lobe_weights(mat);
-    let alphas = disney_aniso_alphas(mat.roughness, mat.anisotropic);
-    let eta = select(mat.ior, 1.0 / mat.ior, front_face);
 
     // Transmission hemisphere
     if (n_dot_i <= 0.0) {
@@ -275,6 +272,26 @@ fn eval_disney_bsdf(
     return res;
 }
 
+fn eval_disney_bsdf(
+    mat: UnpackedMaterial,
+    n_shad: vec3<f32>,
+    tangent: vec3<f32>,
+    wo: vec3<f32>,
+    wi: vec3<f32>,
+    front_face: bool
+) -> BsdfEval {
+    let n_eff = select(-n_shad, n_shad, dot(n_shad, wo) >= 0.0);
+    if (dot(n_eff, wo) <= 1e-5) {
+        return BsdfEval(vec3<f32>(0.0), 0.0);
+    }
+    let frame = make_shading_frame(n_eff, tangent);
+    let wo_l = vec3<f32>(dot(wo, frame[0]), dot(wo, frame[1]), dot(wo, frame[2]));
+    let probs = disney_lobe_weights(mat);
+    let alphas = disney_aniso_alphas(mat.roughness, mat.anisotropic);
+    let eta = select(mat.ior, 1.0 / mat.ior, front_face);
+    return eval_disney_bsdf_local(mat, n_eff, frame, wo, wi, wo_l, probs, alphas, eta);
+}
+
 fn sample_disney_bsdf(
     mat: UnpackedMaterial,
     n_shad: vec3<f32>,
@@ -350,7 +367,7 @@ fn sample_disney_bsdf(
             out.is_delta = true;
             return out;
         }
-        let ev = eval_disney_bsdf(mat, n_shad, tangent, wo, wi, front_face);
+        let ev = eval_disney_bsdf_local(mat, n_eff, frame, wo, wi, wo_l, probs, alphas, eta);
         if (ev.pdf <= 1e-6) {
             return out;
         }
@@ -363,7 +380,7 @@ fn sample_disney_bsdf(
         return out;
     }
 
-    let ev = eval_disney_bsdf(mat, n_shad, tangent, wo, wi, front_face);
+    let ev = eval_disney_bsdf_local(mat, n_eff, frame, wo, wi, wo_l, probs, alphas, eta);
     if (ev.pdf <= 1e-6) {
         return out;
     }
@@ -492,6 +509,14 @@ fn eval_nee_analytic(
     return ev.f * ndotl * l_col * (atten / p_select);
 }
 
+fn sample_emissive_tri_idx(rng: ptr<function, u32>) -> u32 {
+    let n = u.counts.z;
+    let i = min(u32(rand01(rng) * f32(n)), n - 1u);
+    let tri = emissive_tris[i];
+    let pick = rand01(rng);
+    return select(bitcast<u32>(tri.emission_pad.w), i, pick < tri.v1_cdf.w);
+}
+
 fn eval_nee_emissive(
     pos: vec3<f32>,
     shadow_origin: vec3<f32>,
@@ -508,17 +533,7 @@ fn eval_nee_emissive(
     if (num_em == 0u) {
         return vec3<f32>(0.0);
     }
-    let xi = rand01(rng);
-    var lo = 0u;
-    var hi = num_em - 1u;
-    while (lo < hi) {
-        let mid = (lo + hi) >> 1u;
-        if (emissive_tris[mid].v1_cdf.w < xi) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
+    let lo = sample_emissive_tri_idx(rng);
     let em = emissive_tris[lo];
     let u2 = rand2(rng);
     let su0 = sqrt(u2.x);
@@ -580,6 +595,268 @@ fn eval_nee_sky(
     let sky_rad = eval_sky(wi, false);
     let w_mis = power_heuristic(pdf_nee, ev.pdf);
     return ev.f * ndotl * sky_rad * (w_mis / pdf_nee);
+}
+
+fn suffix_nee_probs() -> vec3<f32> {
+    let w_sun = select(0.0, 0.45, max(u.sun_dir_elev.w, 0.0) > 0.0);
+    let w_lights = select(0.0, 0.30, u.counts.y > 0u);
+    let w_em = select(0.0, 0.25, u.counts.z > 0u);
+    let w_tot = w_sun + w_lights + w_em;
+    if (w_tot <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    return vec3<f32>(w_sun, w_lights, w_em) / w_tot;
+}
+
+// Fast 1-shadow-ray NEE for multi-bounce paths & ReSTIR-PT suffix bounces (sky handled by BSDF MIS).
+fn eval_nee_suffix_one(
+    pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    shad_n: vec3<f32>,
+    tangent: vec3<f32>,
+    wo: vec3<f32>,
+    mat: UnpackedMaterial,
+    front_face: bool,
+    rng: ptr<function, u32>
+) -> vec3<f32> {
+    let p = suffix_nee_probs();
+    if (p.x + p.y + p.z <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let n_eff = select(-geom_n, geom_n, dot(geom_n, wo) >= 0.0);
+    let shad_eff = select(-shad_n, shad_n, dot(shad_n, wo) >= 0.0);
+    let pick = rand01(rng);
+
+    var wi = vec3<f32>(0.0, 1.0, 0.0);
+    var max_dist = 1e20;
+    var li_rad = vec3<f32>(0.0);
+    var pdf_nee = 1.0;
+    var use_mis = true;
+
+    if (pick < p.x) {
+        let sun_intensity = max(u.sun_dir_elev.w, 0.0);
+        let sun_dir = safe_normalize(u.sun_dir_elev.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        wi = sample_cone(sun_dir, COS_SUN_ANGLE, rand2(rng));
+        let pdf_solid = 1.0 / SUN_SOLID_ANGLE;
+        pdf_nee = p.x * pdf_solid;
+        li_rad = sun_color_from_dir(sun_dir) * (sun_intensity * pdf_solid);
+    } else if (pick < p.x + p.y) {
+        use_mis = false;
+        let num_lights = u.counts.y;
+        let li = min(u32(rand01(rng) * f32(num_lights)), num_lights - 1u);
+        let light = lights[li];
+        let kind = u32(light.pos_kind.w + 0.5);
+        let l_col = light.color_intensity.xyz * light.color_intensity.w;
+        var atten = 0.0;
+        if (kind == 3u) {
+            wi = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
+            atten = 1.0;
+        } else if (kind == 0u || kind == 1u) {
+            let to_l = light.pos_kind.xyz - pos;
+            let dist2 = max(dot(to_l, to_l), 1e-5);
+            let dist = sqrt(dist2);
+            wi = to_l / dist;
+            max_dist = dist - 1e-3;
+            let range = max(light.dir_range.w, 0.01);
+            let win = max(0.0, 1.0 - pow(dist / range, 4.0));
+            atten = (win * win) / dist2;
+            if (kind == 1u) {
+                let cos_a = dot(-wi, safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0)));
+                atten = atten * clamp((cos_a - light.extra.y) / max(light.extra.x - light.extra.y, 1e-4), 0.0, 1.0);
+            }
+        } else if (kind == 2u) {
+            let fwd = safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0));
+            let frame = build_onb(fwd);
+            let u2 = rand2(rng) - vec2<f32>(0.5);
+            let sample_p = light.pos_kind.xyz + frame[0] * (u2.x * light.extra.x) + frame[1] * (u2.y * light.extra.y);
+            let to_l = sample_p - pos;
+            let dist2 = max(dot(to_l, to_l), 1e-5);
+            let dist = sqrt(dist2);
+            wi = to_l / dist;
+            max_dist = dist - 1e-3;
+            let cos_l = max(dot(fwd, -wi), 0.0);
+            atten = (cos_l * max(light.extra.z, 1e-5)) / dist2;
+        }
+        li_rad = l_col * atten;
+        pdf_nee = p.y / f32(num_lights);
+    } else {
+        let lo = sample_emissive_tri_idx(rng);
+        let em = emissive_tris[lo];
+        let u2 = rand2(rng);
+        let su0 = sqrt(u2.x);
+        let b0 = 1.0 - su0;
+        let b1 = u2.y * su0;
+        let b2 = 1.0 - b0 - b1;
+        let v0 = em.v0_area.xyz;
+        let v1 = em.v1_cdf.xyz;
+        let v2 = em.v2_pad.xyz;
+        let sample_p = v0 * b0 + v1 * b1 + v2 * b2;
+        let em_n = safe_normalize(cross(v1 - v0, v2 - v0), vec3<f32>(0.0, 1.0, 0.0));
+        let to_l = sample_p - pos;
+        let dist2 = max(dot(to_l, to_l), 1e-5);
+        let dist = sqrt(dist2);
+        wi = to_l / dist;
+        max_dist = dist - 2e-3;
+        let cos_em = abs(dot(em_n, -wi));
+        let pdf_area = em.v2_pad.w / max(em.v0_area.w, 1e-8);
+        pdf_nee = p.z * (pdf_area * dist2 / max(cos_em, 1e-6));
+        li_rad = select(vec3<f32>(0.0), em.emission_pad.xyz, cos_em > 1e-5);
+    }
+
+    let ndotl = dot(shad_eff, wi);
+    if (ndotl <= 0.0 || dot(n_eff, wi) <= 0.0 || pdf_nee <= 1e-8 || max(li_rad.x, max(li_rad.y, li_rad.z)) <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ev = eval_disney_bsdf(mat, shad_eff, tangent, wo, wi, front_face);
+    if (ev.pdf <= 1e-6 || trace_shadow_ray(pos + n_eff * 1e-3, wi, max_dist)) {
+        return vec3<f32>(0.0);
+    }
+    let w_mis = select(1.0, power_heuristic(pdf_nee, ev.pdf), use_mis);
+    return clamp_radiance(ev.f * ndotl * li_rad * (w_mis / pdf_nee), 0.0);
+}
+
+// Primary-hit NEE for ReSTIR-PT prefix: 1 Sun shadow ray + 8-candidate RIS over local/emissive lights -> 1 shadow ray.
+fn eval_nee_primary_ris(
+    pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    shad_n: vec3<f32>,
+    tangent: vec3<f32>,
+    wo: vec3<f32>,
+    mat: UnpackedMaterial,
+    front_face: bool,
+    p_em_mis_out: ptr<function, f32>,
+    rng: ptr<function, u32>
+) -> vec3<f32> {
+    let n_eff = select(-geom_n, geom_n, dot(geom_n, wo) >= 0.0);
+    let shad_eff = select(-shad_n, shad_n, dot(shad_n, wo) >= 0.0);
+    let shadow_origin = pos + n_eff * 1e-3;
+
+    var total = eval_nee_sun(shadow_origin, n_eff, shad_eff, tangent, wo, mat, front_face, 1.0, rng);
+
+    let num_lights = u.counts.y;
+    let num_em = u.counts.z;
+    let w_lights = select(0.0, 0.55, num_lights > 0u);
+    let w_em = select(0.0, 0.45, num_em > 0u);
+    let w_tot = w_lights + w_em;
+    if (w_tot <= 0.0) {
+        *p_em_mis_out = 0.0;
+        return clamp_radiance(total, 0.0);
+    }
+
+    let p_lights = w_lights / w_tot;
+    let p_em = w_em / w_tot;
+    *p_em_mis_out = p_em;
+
+    let frame = make_shading_frame(shad_eff, tangent);
+    let wo_l = vec3<f32>(dot(wo, frame[0]), dot(wo, frame[1]), dot(wo, frame[2]));
+    let probs = disney_lobe_weights(mat);
+    let alphas = disney_aniso_alphas(mat.roughness, mat.anisotropic);
+    let eta = select(mat.ior, 1.0 / mat.ior, front_face);
+
+    let m_ris = 4u;
+    var w_sum = 0.0;
+    var best_rad = vec3<f32>(0.0);
+    var best_target = 0.0;
+    var best_wi = vec3<f32>(0.0, 1.0, 0.0);
+    var best_dist = 0.0;
+
+    for (var c = 0u; c < m_ris; c = c + 1u) {
+        var wi = vec3<f32>(0.0, 1.0, 0.0);
+        var max_dist = 1e20;
+        var li_rad = vec3<f32>(0.0);
+        var source_pdf = 1.0;
+        var is_emissive = false;
+
+        if (rand01(rng) < p_lights) {
+            let li = min(u32(rand01(rng) * f32(num_lights)), num_lights - 1u);
+            let light = lights[li];
+            let kind = u32(light.pos_kind.w + 0.5);
+            let l_col = light.color_intensity.xyz * light.color_intensity.w;
+            var atten = 0.0;
+            if (kind == 3u) {
+                wi = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
+                atten = 1.0;
+            } else if (kind == 0u || kind == 1u) {
+                let to_l = light.pos_kind.xyz - pos;
+                let dist2 = max(dot(to_l, to_l), 1e-5);
+                let dist = sqrt(dist2);
+                wi = to_l / dist;
+                max_dist = dist - 1e-3;
+                let range = max(light.dir_range.w, 0.01);
+                let win = max(0.0, 1.0 - pow(dist / range, 4.0));
+                atten = (win * win) / dist2;
+                if (kind == 1u) {
+                    let cos_a = dot(-wi, safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0)));
+                    atten = atten * clamp((cos_a - light.extra.y) / max(light.extra.x - light.extra.y, 1e-4), 0.0, 1.0);
+                }
+            } else if (kind == 2u) {
+                let fwd = safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0));
+                let lfr = build_onb(fwd);
+                let u2 = rand2(rng) - vec2<f32>(0.5);
+                let sample_p = light.pos_kind.xyz + lfr[0] * (u2.x * light.extra.x) + lfr[1] * (u2.y * light.extra.y);
+                let to_l = sample_p - pos;
+                let dist2 = max(dot(to_l, to_l), 1e-5);
+                let dist = sqrt(dist2);
+                wi = to_l / dist;
+                max_dist = dist - 1e-3;
+                let cos_l = max(dot(fwd, -wi), 0.0);
+                atten = (cos_l * max(light.extra.z, 1e-5)) / dist2;
+            }
+            li_rad = l_col * atten;
+            source_pdf = p_lights / f32(num_lights);
+        } else {
+            is_emissive = true;
+            let lo = sample_emissive_tri_idx(rng);
+            let em = emissive_tris[lo];
+            let u2 = rand2(rng);
+            let su0 = sqrt(u2.x);
+            let b0 = 1.0 - su0;
+            let b1 = u2.y * su0;
+            let b2 = 1.0 - b0 - b1;
+            let v0 = em.v0_area.xyz;
+            let v1 = em.v1_cdf.xyz;
+            let v2 = em.v2_pad.xyz;
+            let sample_p = v0 * b0 + v1 * b1 + v2 * b2;
+            let em_n = safe_normalize(cross(v1 - v0, v2 - v0), vec3<f32>(0.0, 1.0, 0.0));
+            let to_l = sample_p - pos;
+            let dist2 = max(dot(to_l, to_l), 1e-5);
+            let dist = sqrt(dist2);
+            wi = to_l / dist;
+            max_dist = dist - 2e-3;
+            let cos_em = abs(dot(em_n, -wi));
+            let pdf_area = em.v2_pad.w / max(em.v0_area.w, 1e-8);
+            source_pdf = p_em * pdf_area * dist2 / max(cos_em, 1e-6);
+            li_rad = select(vec3<f32>(0.0), em.emission_pad.xyz, cos_em > 1e-5);
+        }
+
+        let ndotl = dot(shad_eff, wi);
+        if (ndotl <= 0.0 || dot(n_eff, wi) <= 0.0 || source_pdf <= 1e-8 || max(li_rad.x, max(li_rad.y, li_rad.z)) <= 0.0) {
+            continue;
+        }
+        let ev = eval_disney_bsdf_local(mat, shad_eff, frame, wo, wi, wo_l, probs, alphas, eta);
+        if (ev.pdf <= 1e-6) {
+            continue;
+        }
+        let w_mis = select(1.0, power_heuristic(source_pdf, ev.pdf), is_emissive);
+        let contrib = ev.f * ndotl * li_rad * w_mis;
+        let target_p = luminance(contrib);
+        let w_cand = select(0.0, target_p / source_pdf, target_p > 0.0);
+        w_sum = w_sum + w_cand;
+        if (w_sum > 0.0 && rand01(rng) * w_sum <= w_cand) {
+            best_rad = contrib;
+            best_target = target_p;
+            best_wi = wi;
+            best_dist = max_dist;
+        }
+    }
+
+    if (best_target > 1e-10 && w_sum > 0.0) {
+        if (!trace_shadow_ray(shadow_origin, best_wi, best_dist)) {
+            total = total + best_rad * (w_sum / (f32(m_ris) * best_target));
+        }
+    }
+
+    return clamp_radiance(total, 0.0);
 }
 
 fn eval_nee_direct(

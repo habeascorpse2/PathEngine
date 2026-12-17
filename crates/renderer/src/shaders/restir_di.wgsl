@@ -261,17 +261,7 @@ fn restir_di_initial(@builtin(global_invocation_id) gid: vec3<u32>) {
             source_pdf = p_lights / f32(u.counts.y);
             cand.sample_norm_pdf = vec4<f32>(light.dir_range.xyz, source_pdf);
         } else if (pick < p_sun + p_lights + p_em) {
-            let xi = rand01(&rng);
-            var lo = 0u;
-            var hi = u.counts.z - 1u;
-            while (lo < hi) {
-                let mid = (lo + hi) >> 1u;
-                if (emissive_tris[mid].v1_cdf.w < xi) {
-                    lo = mid + 1u;
-                } else {
-                    hi = mid;
-                }
-            }
+            let lo = sample_emissive_tri_idx(&rng);
             let em = emissive_tris[lo];
             let u2 = rand2(&rng);
             let su0 = sqrt(u2.x);
@@ -449,6 +439,8 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sun_dir = safe_normalize(u.sun_dir_elev.xyz, vec3<f32>(0.0, 1.0, 0.0));
             let sun_intensity = max(u.sun_dir_elev.w, 0.0);
 
+            let p_suf = suffix_nee_probs();
+
             for (var b = 1u; b <= max_bounces; b = b + 1u) {
                 let hit = trace_closest_ray(ray_orig, ray_dir, 1e20);
                 if (hit.t < 0.0) {
@@ -456,12 +448,10 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (prev_delta) {
                             radiance = radiance + throughput * eval_sky(ray_dir, true);
                         } else {
-                            let sky_rad = eval_sky(ray_dir, false);
-                            let pdf_sky = max(dot(prev_shad_n, ray_dir), 0.0) * INV_PI;
-                            radiance = radiance + throughput * sky_rad * power_heuristic(prev_pdf, pdf_sky);
+                            radiance = radiance + throughput * eval_sky(ray_dir, false);
                             if (sun_intensity > 0.0 && dot(ray_dir, sun_dir) >= COS_SUN_ANGLE) {
-                                let pdf_sun = 1.0 / SUN_SOLID_ANGLE;
-                                let sun_rad = sun_color_from_dir(sun_dir) * (sun_intensity * pdf_sun);
+                                let pdf_sun = p_suf.x / SUN_SOLID_ANGLE;
+                                let sun_rad = sun_color_from_dir(sun_dir) * (sun_intensity / SUN_SOLID_ANGLE);
                                 radiance = radiance + throughput * sun_rad * power_heuristic(prev_pdf, pdf_sun);
                             }
                         }
@@ -475,7 +465,7 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
                         radiance = radiance + throughput * h_mat.emission;
                     } else {
                         let cos_em = abs(dot(hit.geom_normal, -ray_dir));
-                        let pdf_em = emissive_hit_pdf_solid(h_mat.emission, hit.t, cos_em);
+                        let pdf_em = emissive_hit_pdf_solid(h_mat.emission, hit.t, cos_em) * p_suf.z;
                         radiance = radiance + throughput * h_mat.emission * power_heuristic(prev_pdf, pdf_em);
                     }
                 }
@@ -487,7 +477,7 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let h_wo = -ray_dir;
                 let h_ff = hit.front_face != 0u;
                 if (h_mat.transmission < 0.99) {
-                    radiance = radiance + throughput * eval_nee_direct(
+                    radiance = radiance + throughput * eval_nee_suffix_one(
                         hit.world_pos, hit.geom_normal, hit.shad_normal, hit.tangent.xyz, h_wo, h_mat, h_ff, &rng
                     );
                 }

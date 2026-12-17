@@ -135,6 +135,7 @@ pub fn run_headless_screenshot(args: &CliArgs) -> Result<(), String> {
             .map_err(|e| format!("GPU poll failed: {e}"))?;
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    renderer.dump_profile();
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {

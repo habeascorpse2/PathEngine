@@ -51,6 +51,7 @@ struct CachedMeshMeta {
     tri_count: u32,
     blas_node_offset: u32,
     blas_node_count: u32,
+    bvh_tri_vec4_offset: u32,
 }
 
 struct GrowableBuffer {
@@ -123,9 +124,13 @@ struct RenderTargets {
     gb_norm_rough: wgpu::Texture,
     gb_albedo_metal: wgpu::Texture,
     _gb_motion_inst: wgpu::Texture,
+    prev_gb_pos_depth: wgpu::Texture,
+    prev_gb_norm_rough: wgpu::Texture,
     _raw_radiance: wgpu::Texture,
     _accum_a: wgpu::Texture,
     _accum_b: wgpu::Texture,
+    _moments_a: wgpu::Texture,
+    _moments_b: wgpu::Texture,
     hdr_a: wgpu::Texture,
     hdr_b: wgpu::Texture,
     _depth_tex: wgpu::Texture,
@@ -187,9 +192,15 @@ impl RenderTargets {
             create_rgba32f_tex(device, "gb_albedo_metal", width, height);
         let (gb_motion_inst, gb_motion_view) =
             create_rgba32f_tex(device, "gb_motion_inst", width, height);
+        let (prev_gb_pos_depth, prev_gb_pos_view) =
+            create_rgba32f_tex(device, "prev_gb_pos_depth", width, height);
+        let (prev_gb_norm_rough, prev_gb_norm_view) =
+            create_rgba32f_tex(device, "prev_gb_norm_rough", width, height);
         let (raw_radiance, raw_view) = create_rgba32f_tex(device, "raw_radiance", width, height);
         let (accum_a, accum_a_view) = create_rgba32f_tex(device, "accum_a", width, height);
         let (accum_b, accum_b_view) = create_rgba32f_tex(device, "accum_b", width, height);
+        let (moments_a, moments_a_view) = create_rgba32f_tex(device, "moments_a", width, height);
+        let (moments_b, moments_b_view) = create_rgba32f_tex(device, "moments_b", width, height);
         let (hdr_a, hdr_a_view) = create_rgba32f_tex(device, "hdr_a", width, height);
         let (hdr_b, hdr_b_view) = create_rgba32f_tex(device, "hdr_b", width, height);
 
@@ -286,7 +297,9 @@ impl RenderTargets {
         let make_denoise_bg = |label: &str,
                                step_buf: &wgpu::Buffer,
                                in_view: &wgpu::TextureView,
+                               moments_in: &wgpu::TextureView,
                                accum_out: &wgpu::TextureView,
+                               moments_out: &wgpu::TextureView,
                                hdr_out: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -296,11 +309,16 @@ impl RenderTargets {
                     buf_entry(1, step_buf),
                     tex_entry(2, &gb_pos_view),
                     tex_entry(3, &gb_norm_view),
-                    tex_entry(4, &gb_motion_view),
-                    tex_entry(5, &raw_view),
-                    tex_entry(6, in_view),
-                    tex_entry(7, accum_out),
-                    tex_entry(8, hdr_out),
+                    tex_entry(4, &gb_albedo_view),
+                    tex_entry(5, &gb_motion_view),
+                    tex_entry(6, &prev_gb_pos_view),
+                    tex_entry(7, &prev_gb_norm_view),
+                    tex_entry(8, &raw_view),
+                    tex_entry(9, in_view),
+                    tex_entry(10, moments_in),
+                    tex_entry(11, accum_out),
+                    tex_entry(12, moments_out),
+                    tex_entry(13, hdr_out),
                 ],
             })
         };
@@ -309,14 +327,18 @@ impl RenderTargets {
             "accum_bg_0",
             &atrous_step_bufs[0],
             &accum_a_view,
+            &moments_a_view,
             &accum_b_view,
+            &moments_b_view,
             &hdr_a_view,
         );
         let accum_bg_1 = make_denoise_bg(
             "accum_bg_1",
             &atrous_step_bufs[0],
             &accum_b_view,
+            &moments_b_view,
             &accum_a_view,
+            &moments_a_view,
             &hdr_a_view,
         );
 
@@ -332,14 +354,18 @@ impl RenderTargets {
                 "atrous_ab",
                 step_buf,
                 &hdr_a_view,
+                &moments_a_view,
                 accum_dummy,
+                &moments_b_view,
                 &hdr_b_view,
             ));
             atrous_bg_ba.push(make_denoise_bg(
                 "atrous_ba",
                 step_buf,
                 &hdr_b_view,
+                &moments_a_view,
                 accum_dummy,
+                &moments_b_view,
                 &hdr_a_view,
             ));
         }
@@ -375,9 +401,13 @@ impl RenderTargets {
             gb_norm_rough,
             gb_albedo_metal,
             _gb_motion_inst: gb_motion_inst,
+            prev_gb_pos_depth,
+            prev_gb_norm_rough,
             _raw_radiance: raw_radiance,
             _accum_a: accum_a,
             _accum_b: accum_b,
+            _moments_a: moments_a,
+            _moments_b: moments_b,
             hdr_a,
             hdr_b,
             _depth_tex: depth_tex,
@@ -433,7 +463,7 @@ pub struct PathTracerRenderer {
     blases: Vec<Option<BlasData>>,
     global_vertices: Vec<GpuVertex>,
     global_tri_indices: Vec<u32>,
-    global_blas_nodes: Vec<GpuBvhNode>,
+    global_blas_data: Vec<[f32; 4]>,
     cached_materials: Vec<DisneyMaterial>,
     cached_tex_count: usize,
     raster_opaque_draws: Vec<(u32, u32)>,
@@ -454,6 +484,108 @@ pub struct PathTracerRenderer {
     optix_denoiser: Option<optix_denoiser::OptixDenoiserBackend>,
     optix_staging: Option<OptixStaging>,
     optix_init_failed: bool,
+
+    // Optional GPU timestamp profiler (enabled when PATHENGINE_PROFILE=1)
+    profiler: Option<GpuProfiler>,
+}
+
+struct GpuProfiler {
+    query_set: wgpu::QuerySet,
+    resolve_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+    timestamp_period_ns: f64,
+    labels: Vec<String>,
+}
+
+impl GpuProfiler {
+    const MAX_QUERIES: u32 = 32;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if std::env::var_os("PATHENGINE_PROFILE").is_none() {
+            return None;
+        }
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("gpu_profiler_queries"),
+            ty: wgpu::QueryType::Timestamp,
+            count: Self::MAX_QUERIES,
+        });
+        let buf_size = (Self::MAX_QUERIES as u64) * 8;
+        let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_profiler_resolve"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_profiler_readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Some(Self {
+            query_set,
+            resolve_buf,
+            readback_buf,
+            timestamp_period_ns: queue.get_timestamp_period() as f64,
+            labels: Vec::new(),
+        })
+    }
+
+    fn begin_frame(&mut self) {
+        self.labels.clear();
+    }
+
+    fn alloc_pass(&mut self, label: impl Into<String>) -> Option<(u32, u32)> {
+        let idx = (self.labels.len() as u32) * 2;
+        if idx + 1 >= Self::MAX_QUERIES {
+            return None;
+        }
+        self.labels.push(label.into());
+        Some((idx, idx + 1))
+    }
+
+    fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
+        let count = ((self.labels.len() as u32) * 2).min(Self::MAX_QUERIES);
+        if count == 0 {
+            return;
+        }
+        encoder.resolve_query_set(&self.query_set, 0..count, &self.resolve_buf, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve_buf, 0, &self.readback_buf, 0, (count as u64) * 8);
+    }
+
+    fn dump(&self, device: &wgpu::Device) {
+        if self.labels.is_empty() {
+            return;
+        }
+        let count = self.labels.len() * 2;
+        let slice = self.readback_buf.slice(..((count * 8) as u64));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+            return;
+        }
+        {
+            let data = slice.get_mapped_range().unwrap();
+            let timestamps: &[u64] = bytemuck::cast_slice(&data);
+            let mut total_ms = 0.0;
+            let mut parts = Vec::with_capacity(self.labels.len());
+            for (i, label) in self.labels.iter().enumerate() {
+                let t0 = timestamps[i * 2];
+                let t1 = timestamps[i * 2 + 1];
+                let ms = (t1.saturating_sub(t0) as f64) * self.timestamp_period_ns * 1e-6;
+                total_ms += ms;
+                parts.push(format!("{label}: {ms:.2}ms"));
+            }
+            eprintln!("[GPU Profile] total={total_ms:.2}ms | {}", parts.join(" | "));
+        }
+        self.readback_buf.unmap();
+    }
 }
 
 struct OptixStaging {
@@ -514,9 +646,15 @@ impl PathTracerRenderer {
         );
 
         let limits = adapter.limits();
+        let mut features = wgpu::Features::empty();
+        if std::env::var_os("PATHENGINE_PROFILE").is_some()
+            && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("PathTracerDevice"),
-            required_features: wgpu::Features::empty(),
+            required_features: features,
             required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -575,7 +713,8 @@ impl PathTracerRenderer {
         for i in 0..MAX_ATROUS_ITERS {
             let params = AtrousParams {
                 step_size: 1u32 << i,
-                _pad: [0; 3],
+                iter_idx: i as u32,
+                _pad: [0; 2],
             };
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("atrous_params"),
@@ -599,11 +738,11 @@ impl PathTracerRenderer {
             wgpu::BufferUsages::STORAGE,
             &[0u32],
         );
-        let blas_nodes_buf = GrowableBuffer::new::<GpuBvhNode>(
+        let blas_nodes_buf = GrowableBuffer::new::<[f32; 4]>(
             &device,
             "blas_nodes_buf",
             wgpu::BufferUsages::STORAGE,
-            &[GpuBvhNode::default()],
+            &[[0.0_f32; 4]; 2],
         );
         let tlas_nodes_buf = GrowableBuffer::new::<GpuBvhNode>(
             &device,
@@ -697,6 +836,7 @@ impl PathTracerRenderer {
             height,
         );
 
+        let profiler = GpuProfiler::new(&device, &queue);
         Ok(Self {
             device,
             queue,
@@ -724,7 +864,7 @@ impl PathTracerRenderer {
             blases: Vec::new(),
             global_vertices: Vec::new(),
             global_tri_indices: Vec::new(),
-            global_blas_nodes: Vec::new(),
+            global_blas_data: Vec::new(),
             cached_materials: Vec::new(),
             cached_tex_count: 0,
             raster_opaque_draws: Vec::new(),
@@ -741,6 +881,7 @@ impl PathTracerRenderer {
             optix_denoiser: None,
             optix_staging: None,
             optix_init_failed: false,
+            profiler,
         })
     }
 
@@ -813,18 +954,19 @@ impl PathTracerRenderer {
                 self.cached_tex_count = scene.textures.len();
             }
 
-            // Build BLAS per mesh and flatten into global vertex/index/node buffers.
+            // Build BLAS per mesh and flatten into global vertex/index/node+tri buffers.
             self.cached_meshes.clear();
             self.blases.clear();
             self.global_vertices.clear();
             self.global_tri_indices.clear();
-            self.global_blas_nodes.clear();
+            self.global_blas_data.clear();
 
+            let mut total_blas_nodes = 0_u32;
             for mesh in &scene.meshes {
                 let vert_offset = self.global_vertices.len() as u32;
                 let vert_count = mesh.vertices.len() as u32;
                 let tri_offset = (self.global_tri_indices.len() / 3) as u32;
-                let blas_node_offset = self.global_blas_nodes.len() as u32;
+                let blas_node_offset = total_blas_nodes;
 
                 for v in &mesh.vertices {
                     self.global_vertices.push(GpuVertex {
@@ -841,7 +983,21 @@ impl PathTracerRenderer {
                 for &local_idx in &blas.tri_indices {
                     self.global_tri_indices.push(vert_offset + local_idx);
                 }
-                self.global_blas_nodes.extend_from_slice(&blas.nodes);
+                for n in &blas.nodes {
+                    self.global_blas_data.push([
+                        n.aabb_min[0],
+                        n.aabb_min[1],
+                        n.aabb_min[2],
+                        f32::from_bits(n.left_first),
+                    ]);
+                    self.global_blas_data.push([
+                        n.aabb_max[0],
+                        n.aabb_max[1],
+                        n.aabb_max[2],
+                        f32::from_bits(n.tri_count),
+                    ]);
+                }
+                total_blas_nodes += blas_node_count;
 
                 self.cached_meshes.push(CachedMeshMeta {
                     vert_offset,
@@ -850,8 +1006,25 @@ impl PathTracerRenderer {
                     tri_count,
                     blas_node_offset,
                     blas_node_count,
+                    bvh_tri_vec4_offset: 0,
                 });
                 self.blases.push(Some(blas));
+            }
+
+            // Append contiguous local-space triangle packets (v0, e1, e2) in BLAS leaf order.
+            for meta in &mut self.cached_meshes {
+                meta.bvh_tri_vec4_offset = self.global_blas_data.len() as u32;
+                let t_start = meta.tri_offset as usize;
+                let t_end = t_start + meta.tri_count as usize;
+                for t in t_start..t_end {
+                    let base = t * 3;
+                    let p0 = self.global_vertices[self.global_tri_indices[base] as usize].pos_u;
+                    let p1 = self.global_vertices[self.global_tri_indices[base + 1] as usize].pos_u;
+                    let p2 = self.global_vertices[self.global_tri_indices[base + 2] as usize].pos_u;
+                    self.global_blas_data.push([p0[0], p0[1], p0[2], 0.0]);
+                    self.global_blas_data.push([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2], 0.0]);
+                    self.global_blas_data.push([p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2], 0.0]);
+                }
             }
 
             need_rebind |= self
@@ -862,7 +1035,7 @@ impl PathTracerRenderer {
                     .upload(&self.device, &self.queue, &self.global_tri_indices);
             need_rebind |=
                 self.blas_nodes_buf
-                    .upload(&self.device, &self.queue, &self.global_blas_nodes);
+                    .upload(&self.device, &self.queue, &self.global_blas_data);
         } else if !dirty_meshes.is_empty() {
             scene_changed = true;
             for &mid in dirty_meshes {
@@ -892,14 +1065,48 @@ impl PathTracerRenderer {
                     bytemuck::cast_slice(&self.global_vertices[v_start..v_end]),
                 );
 
-                let n_start = meta.blas_node_offset as usize;
-                let n_end = n_start + meta.blas_node_count as usize;
-                self.global_blas_nodes[n_start..n_end].copy_from_slice(&blas.nodes);
+                let n_start_vec4 = (meta.blas_node_offset as usize) * 2;
+                let n_end_vec4 = n_start_vec4 + (meta.blas_node_count as usize) * 2;
+                for (ni, n) in blas.nodes.iter().enumerate() {
+                    self.global_blas_data[n_start_vec4 + ni * 2] = [
+                        n.aabb_min[0],
+                        n.aabb_min[1],
+                        n.aabb_min[2],
+                        f32::from_bits(n.left_first),
+                    ];
+                    self.global_blas_data[n_start_vec4 + ni * 2 + 1] = [
+                        n.aabb_max[0],
+                        n.aabb_max[1],
+                        n.aabb_max[2],
+                        f32::from_bits(n.tri_count),
+                    ];
+                }
                 self.queue.write_buffer(
                     &self.blas_nodes_buf.buffer,
-                    (n_start * size_of::<GpuBvhNode>()) as u64,
-                    bytemuck::cast_slice(&self.global_blas_nodes[n_start..n_end]),
+                    (n_start_vec4 * size_of::<[f32; 4]>()) as u64,
+                    bytemuck::cast_slice(&self.global_blas_data[n_start_vec4..n_end_vec4]),
                 );
+
+                let tri_v4_start = meta.bvh_tri_vec4_offset as usize;
+                let tri_v4_end = tri_v4_start + (meta.tri_count as usize) * 3;
+                let t_start = meta.tri_offset as usize;
+                for local_t in 0..(meta.tri_count as usize) {
+                    let base = (t_start + local_t) * 3;
+                    let p0 = self.global_vertices[self.global_tri_indices[base] as usize].pos_u;
+                    let p1 = self.global_vertices[self.global_tri_indices[base + 1] as usize].pos_u;
+                    let p2 = self.global_vertices[self.global_tri_indices[base + 2] as usize].pos_u;
+                    let dst = tri_v4_start + local_t * 3;
+                    self.global_blas_data[dst] = [p0[0], p0[1], p0[2], 0.0];
+                    self.global_blas_data[dst + 1] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2], 0.0];
+                    self.global_blas_data[dst + 2] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2], 0.0];
+                }
+                if tri_v4_end > tri_v4_start {
+                    self.queue.write_buffer(
+                        &self.blas_nodes_buf.buffer,
+                        (tri_v4_start * size_of::<[f32; 4]>()) as u64,
+                        bytemuck::cast_slice(&self.global_blas_data[tri_v4_start..tri_v4_end]),
+                    );
+                }
             }
         }
 
@@ -1060,6 +1267,11 @@ impl PathTracerRenderer {
             &scene.materials,
         );
 
+        // Replace `meta2[3]` (mesh_idx) with packed `bvh_tri_vec4_offset` for GPU ray traversal.
+        for (inst, &mesh_idx) in gpu_instances.iter_mut().zip(&inst_mesh_indices) {
+            inst.meta2[3] = self.cached_meshes[mesh_idx].bvh_tri_vec4_offset;
+        }
+
         let num_instances = gpu_instances.len() as u32;
         let num_lights = gpu_lights.len() as u32;
         let num_emissive = emissive_tris.len() as u32;
@@ -1212,7 +1424,7 @@ impl PathTracerRenderer {
                 u32::from(config.restir_temporal),
                 u32::from(config.restir_spatial),
                 config.restir_spatial_taps,
-                config.denoise_iterations.min(MAX_ATROUS_ITERS as u32),
+                config.denoise_iterations.clamp(1, MAX_ATROUS_ITERS as u32),
             ],
             pt_floats: [
                 config.restir_spatial_radius,
@@ -1307,13 +1519,12 @@ impl PathTracerRenderer {
             return;
         }
 
+        if let Some(p) = self.profiler.as_mut() {
+            p.begin_frame();
+        }
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
-        let accum_bg = if self.accum_ping_pong {
-            &self.targets.accum_bg_1
-        } else {
-            &self.targets.accum_bg_0
-        };
+        let accum_ping_pong = self.accum_ping_pong;
         let mut final_hdr_is_b = false;
 
         let try_optix = denoiser_mode == DenoiserMode::OptixAi && !self.optix_init_failed;
@@ -1360,6 +1571,11 @@ impl PathTracerRenderer {
                         label: Some("accum_progressive_optix"),
                         timestamp_writes: None,
                     });
+                    let accum_bg = if accum_ping_pong {
+                        &self.targets.accum_bg_1
+                    } else {
+                        &self.targets.accum_bg_0
+                    };
                     pass.set_pipeline(&self.pipelines.accum_progressive);
                     pass.set_bind_group(0, accum_bg, &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1502,36 +1718,88 @@ impl PathTracerRenderer {
 
             if denoiser_mode != DenoiserMode::Off {
                 {
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("denoise_temporal"));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("denoise_temporal"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
                     });
+                    let accum_bg = if accum_ping_pong {
+                        &self.targets.accum_bg_1
+                    } else {
+                        &self.targets.accum_bg_0
+                    };
                     pass.set_pipeline(&self.pipelines.denoise_temporal);
                     pass.set_bind_group(0, accum_bg, &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
 
-                let iters = (config.denoise_iterations as usize).min(MAX_ATROUS_ITERS);
+                let iters = (config.denoise_iterations as usize).clamp(1, MAX_ATROUS_ITERS);
                 for i in 0..iters {
                     let bg = if i % 2 == 0 {
                         &self.targets.atrous_bg_ab[i]
                     } else {
                         &self.targets.atrous_bg_ba[i]
                     };
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(format!("atrous_{i}")));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("denoise_atrous"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
                     });
                     pass.set_pipeline(&self.pipelines.denoise_atrous);
                     pass.set_bind_group(0, bg, &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                     final_hdr_is_b = !final_hdr_is_b;
                 }
+
+                // Preserve current frame G-buffer for next frame's temporal reprojection validation.
+                let copy_extent = wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                };
+                for (src_tex, dst_tex) in [
+                    (&self.targets._gb_pos_depth, &self.targets.prev_gb_pos_depth),
+                    (&self.targets.gb_norm_rough, &self.targets.prev_gb_norm_rough),
+                ] {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: dst_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        copy_extent,
+                    );
+                }
             } else {
+                let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("accum_progressive"));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("accum_progressive"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(e),
+                    }),
                 });
+                let accum_bg = if accum_ping_pong {
+                    &self.targets.accum_bg_1
+                } else {
+                    &self.targets.accum_bg_0
+                };
                 pass.set_pipeline(&self.pipelines.accum_progressive);
                 pass.set_bind_group(0, accum_bg, &[]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -1547,13 +1815,22 @@ impl PathTracerRenderer {
             &self.targets.tonemap_bg_a
         };
         {
+            let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("tonemap"));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tonemap_pass"),
-                timestamp_writes: None,
+                timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                    query_set: &p.query_set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: Some(e),
+                }),
             });
             pass.set_pipeline(&self.pipelines.tonemap);
             pass.set_bind_group(0, tonemap_bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        if let Some(p) = self.profiler.as_ref() {
+            p.resolve(encoder);
         }
 
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -1574,17 +1851,29 @@ impl PathTracerRenderer {
         self.optix_denoiser.is_some() && !self.optix_init_failed
     }
 
+    /// Prints GPU pass timestamp timings when `PATHENGINE_PROFILE` is enabled.
+    pub fn dump_profile(&self) {
+        if let Some(p) = self.profiler.as_ref() {
+            p.dump(&self.device);
+        }
+    }
+
     fn encode_gbuffer_and_integrator(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         config: &RenderConfig,
         wg_x: u32,
         wg_y: u32,
     ) {
         {
+            let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("gbuffer"));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gbuffer_pass"),
-                timestamp_writes: None,
+                timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                    query_set: &p.query_set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: Some(e),
+                }),
             });
             pass.set_pipeline(&self.pipelines.gbuffer);
             pass.set_bind_group(0, &self.scene_bg, &[]);
@@ -1594,9 +1883,14 @@ impl PathTracerRenderer {
 
         match config.integrator {
             IntegratorMode::PurePathTracing => {
+                let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("pt_pure"));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("pt_pure_pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(e),
+                    }),
                 });
                 pass.set_pipeline(&self.pipelines.pt_pure);
                 pass.set_bind_group(0, &self.scene_bg, &[]);
@@ -1604,9 +1898,14 @@ impl PathTracerRenderer {
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
             IntegratorMode::PathTracingNEE => {
+                let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("pt_nee"));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("pt_nee_pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                        query_set: &p.query_set,
+                        beginning_of_pass_write_index: Some(b),
+                        end_of_pass_write_index: Some(e),
+                    }),
                 });
                 pass.set_pipeline(&self.pipelines.pt_nee);
                 pass.set_bind_group(0, &self.scene_bg, &[]);
@@ -1619,9 +1918,14 @@ impl PathTracerRenderer {
                     ("restir_di_temporal", &self.pipelines.restir_di_temporal),
                     ("restir_di_spatial_shade", &self.pipelines.restir_di_spatial_shade),
                 ] {
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(label));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some(label),
-                        timestamp_writes: None,
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &self.scene_bg, &[]);
@@ -1635,9 +1939,14 @@ impl PathTracerRenderer {
                     ("restir_pt_temporal", &self.pipelines.restir_pt_temporal),
                     ("restir_pt_spatial_shade", &self.pipelines.restir_pt_spatial_shade),
                 ] {
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(label));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some(label),
-                        timestamp_writes: None,
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &self.scene_bg, &[]);

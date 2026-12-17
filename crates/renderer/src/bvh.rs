@@ -304,17 +304,43 @@ pub fn build_emissive_table(
         return Vec::new();
     }
 
-    let mut running = 0.0_f64;
-    for (i, tri) in out.iter_mut().enumerate() {
-        let p = powers[i];
-        running += p;
-        let cdf = if i + 1 == powers.len() {
-            1.0
+    // Build Vose's O(1) Alias Table:
+    // - `v1_cdf[3]` stores the probability threshold in [0, 1]
+    // - `v2_pad[3]` stores normalized power `p_i / total_power` (for exact PDF evaluation)
+    // - `emission_pad[3]` stores `f32::from_bits(alias_idx as u32)`
+    let n = out.len();
+    let mut scaled = Vec::with_capacity(n);
+    let mut small = Vec::with_capacity(n);
+    let mut large = Vec::with_capacity(n);
+    for (i, &p) in powers.iter().enumerate() {
+        let norm = (p / total_power) as f32;
+        out[i].v2_pad[3] = norm;
+        let q = (p / total_power) * (n as f64);
+        scaled.push(q);
+        if q < 1.0 {
+            small.push(i);
         } else {
-            (running / total_power) as f32
-        };
-        tri.v1_cdf[3] = cdf;
-        tri.v2_pad[3] = (p / total_power) as f32;
+            large.push(i);
+        }
+    }
+
+    while let (Some(l), Some(g)) = (small.pop(), large.pop()) {
+        out[l].v1_cdf[3] = (scaled[l] as f32).clamp(0.0, 1.0);
+        out[l].emission_pad[3] = f32::from_bits(g as u32);
+        scaled[g] = (scaled[g] + scaled[l]) - 1.0;
+        if scaled[g] < 1.0 {
+            small.push(g);
+        } else {
+            large.push(g);
+        }
+    }
+    for g in large {
+        out[g].v1_cdf[3] = 1.0;
+        out[g].emission_pad[3] = f32::from_bits(g as u32);
+    }
+    for l in small {
+        out[l].v1_cdf[3] = 1.0;
+        out[l].emission_pad[3] = f32::from_bits(l as u32);
     }
 
     out

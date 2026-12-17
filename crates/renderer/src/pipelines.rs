@@ -282,8 +282,13 @@ fn create_denoise_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             tex_2d_unfilterable(4),
             tex_2d_unfilterable(5),
             tex_2d_unfilterable(6),
-            storage_tex_write(7, wgpu::TextureFormat::Rgba32Float),
-            storage_tex_write(8, wgpu::TextureFormat::Rgba32Float),
+            tex_2d_unfilterable(7),
+            tex_2d_unfilterable(8),
+            tex_2d_unfilterable(9),
+            tex_2d_unfilterable(10),
+            storage_tex_write(11, wgpu::TextureFormat::Rgba32Float),
+            storage_tex_write(12, wgpu::TextureFormat::Rgba32Float),
+            storage_tex_write(13, wgpu::TextureFormat::Rgba32Float),
         ],
     })
 }

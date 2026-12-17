@@ -70,7 +70,7 @@ impl DenoiserMode {
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Off => "Desligado",
-            Self::Svgf => "SVGF (À-Trous)",
+            Self::Svgf => "NRD ReLAX / SVGF",
             Self::OptixAi => "NVIDIA OptiX AI",
         }
     }
@@ -173,7 +173,7 @@ impl Default for RenderConfig {
             restir_spatial_radius: 30.0,
             enable_denoiser: true,
             denoiser_mode: DenoiserMode::Svgf,
-            denoise_iterations: 3,
+            denoise_iterations: 4,
             progressive_accumulate: true,
             russian_roulette: true,
             firefly_clamp: 20.0,
