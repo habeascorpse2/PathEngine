@@ -1,0 +1,16 @@
+[package]
+name = "renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine_core.workspace = true
+scene.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+libloading.workspace = true
+pollster.workspace = true
+log.workspace = true

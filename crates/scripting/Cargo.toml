@@ -1,0 +1,12 @@
+[package]
+name = "scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine_core.workspace = true
+scene.workspace = true
+glam.workspace = true
+rhai.workspace = true
+log.workspace = true

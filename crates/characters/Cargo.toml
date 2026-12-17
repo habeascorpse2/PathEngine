@@ -1,0 +1,14 @@
+[package]
+name = "characters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine_core.workspace = true
+scene.workspace = true
+physics.workspace = true
+animation.workspace = true
+glam.workspace = true
+serde.workspace = true
+log.workspace = true

@@ -1,0 +1,2341 @@
+//! GPU compute path-tracer (Disney Principled BSDF + ReSTIR-DI + ReSTIR-PT + SVGF)
+//! powered by `wgpu`.
+
+pub mod atlas;
+pub mod bvh;
+pub mod gpu_types;
+mod optix_denoiser;
+pub mod pipelines;
+
+pub use engine_core;
+pub use scene;
+
+use std::mem::size_of;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use engine_core::{
+    Aabb, CameraState, DenoiserMode, DisneyMaterial, EntityId, IntegratorMode, LightKind, MeshId,
+    RenderConfig, ToneMapMode, ViewportRenderMode,
+};
+use glam::Vec3;
+use log::{info, warn};
+use scene::SceneGraph;
+
+use crate::atlas::TextureAtlas;
+use crate::bvh::{BlasData, build_blas, build_emissive_table, build_tlas, refit_blas};
+use crate::gpu_types::{
+    AtrousParams, DIReservoir, FrameUniforms, GpuBvhNode, GpuEmissiveTri, GpuInstance, GpuLight,
+    GpuMaterial, GpuTexRect, GpuVertex, PathReservoir, PrimaryHit, RasterSelectionUniform,
+};
+use crate::pipelines::RendererPipelines;
+
+const MAX_ATROUS_ITERS: usize = 8;
+
+/// High-level scene and accumulation statistics reported by [`PathTracerRenderer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RendererStats {
+    pub triangles: u32,
+    pub instances: u32,
+    pub lights: u32,
+    pub emissive_tris: u32,
+    pub accum_frames: u32,
+}
+
+#[derive(Clone, Debug)]
+struct CachedMeshMeta {
+    vert_offset: u32,
+    vert_count: u32,
+    tri_offset: u32,
+    tri_count: u32,
+    blas_node_offset: u32,
+    blas_node_count: u32,
+}
+
+struct GrowableBuffer {
+    buffer: wgpu::Buffer,
+    capacity_bytes: u64,
+    usage: wgpu::BufferUsages,
+    label: &'static str,
+}
+
+impl GrowableBuffer {
+    fn new<T: Pod>(
+        device: &wgpu::Device,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        initial: &[T],
+    ) -> Self {
+        let min_bytes = size_of::<T>().max(16) as u64;
+        let data_bytes = std::mem::size_of_val(initial) as u64;
+        let capacity_bytes = data_bytes.max(min_bytes).next_power_of_two();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity_bytes,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity_bytes,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            label,
+        }
+    }
+
+    /// Writes `data` (or a single zeroed element if empty) and returns `true` if reallocated.
+    fn upload<T: Pod + Zeroable>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[T],
+    ) -> bool {
+        let fallback = [T::zeroed()];
+        let slice = if data.is_empty() { &fallback } else { data };
+        let needed = std::mem::size_of_val(slice) as u64;
+        let mut reallocated = false;
+        if needed > self.capacity_bytes {
+            self.capacity_bytes = needed.next_power_of_two();
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: self.capacity_bytes,
+                usage: self.usage,
+                mapped_at_creation: false,
+            });
+            reallocated = true;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(slice));
+        reallocated
+    }
+}
+
+struct RenderTargets {
+    width: u32,
+    height: u32,
+    _primary_hits: wgpu::Buffer,
+    _di_curr: wgpu::Buffer,
+    _di_prev: wgpu::Buffer,
+    _pt_curr: wgpu::Buffer,
+    _pt_prev: wgpu::Buffer,
+
+    _gb_pos_depth: wgpu::Texture,
+    gb_norm_rough: wgpu::Texture,
+    gb_albedo_metal: wgpu::Texture,
+    _gb_motion_inst: wgpu::Texture,
+    _raw_radiance: wgpu::Texture,
+    _accum_a: wgpu::Texture,
+    _accum_b: wgpu::Texture,
+    hdr_a: wgpu::Texture,
+    hdr_b: wgpu::Texture,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    display_tex: wgpu::Texture,
+    display_view: wgpu::TextureView,
+
+    gbuffer_bg: wgpu::BindGroup,
+    pathtrace_bg: wgpu::BindGroup,
+    restir_di_bg: wgpu::BindGroup,
+    restir_pt_bg: wgpu::BindGroup,
+    accum_bg_0: wgpu::BindGroup,
+    accum_bg_1: wgpu::BindGroup,
+    atrous_bg_ab: Vec<wgpu::BindGroup>,
+    atrous_bg_ba: Vec<wgpu::BindGroup>,
+    tonemap_bg_a: wgpu::BindGroup,
+    tonemap_bg_b: wgpu::BindGroup,
+}
+
+impl RenderTargets {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &RendererPipelines,
+        frame_uniform_buf: &wgpu::Buffer,
+        atrous_step_bufs: &[wgpu::Buffer],
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let pixel_count = (width as u64) * (height as u64);
+        let primary_hits = create_rw_storage_buf(
+            device,
+            "primary_hits",
+            pixel_count * size_of::<PrimaryHit>() as u64,
+        );
+        let di_curr = create_rw_storage_buf(
+            device,
+            "di_curr",
+            pixel_count * size_of::<DIReservoir>() as u64,
+        );
+        let di_prev = create_rw_storage_buf(
+            device,
+            "di_prev",
+            pixel_count * size_of::<DIReservoir>() as u64,
+        );
+        let pt_curr = create_rw_storage_buf(
+            device,
+            "pt_curr",
+            pixel_count * size_of::<PathReservoir>() as u64,
+        );
+        let pt_prev = create_rw_storage_buf(
+            device,
+            "pt_prev",
+            pixel_count * size_of::<PathReservoir>() as u64,
+        );
+
+        let (gb_pos_depth, gb_pos_view) = create_rgba32f_tex(device, "gb_pos_depth", width, height);
+        let (gb_norm_rough, gb_norm_view) = create_rgba32f_tex(device, "gb_norm_rough", width, height);
+        let (gb_albedo_metal, gb_albedo_view) =
+            create_rgba32f_tex(device, "gb_albedo_metal", width, height);
+        let (gb_motion_inst, gb_motion_view) =
+            create_rgba32f_tex(device, "gb_motion_inst", width, height);
+        let (raw_radiance, raw_view) = create_rgba32f_tex(device, "raw_radiance", width, height);
+        let (accum_a, accum_a_view) = create_rgba32f_tex(device, "accum_a", width, height);
+        let (accum_b, accum_b_view) = create_rgba32f_tex(device, "accum_b", width, height);
+        let (hdr_a, hdr_a_view) = create_rgba32f_tex(device, "hdr_a", width, height);
+        let (hdr_b, hdr_b_view) = create_rgba32f_tex(device, "hdr_b", width, height);
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raster_depth_tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let display_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("display_tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let display_view = display_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let gbuffer_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gbuffer_bg"),
+            layout: &pipelines.gbuffer_bgl,
+            entries: &[
+                buf_entry(0, &primary_hits),
+                tex_entry(1, &gb_pos_view),
+                tex_entry(2, &gb_norm_view),
+                tex_entry(3, &gb_albedo_view),
+                tex_entry(4, &gb_motion_view),
+            ],
+        });
+
+        let pathtrace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pathtrace_bg"),
+            layout: &pipelines.pathtrace_bgl,
+            entries: &[
+                buf_entry(0, &primary_hits),
+                tex_entry(1, &gb_pos_view),
+                tex_entry(2, &gb_norm_view),
+                tex_entry(3, &gb_albedo_view),
+                tex_entry(4, &gb_motion_view),
+                tex_entry(5, &raw_view),
+            ],
+        });
+
+        let restir_di_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restir_di_bg"),
+            layout: &pipelines.restir_bgl,
+            entries: &[
+                buf_entry(0, &primary_hits),
+                buf_entry(1, &di_curr),
+                buf_entry(2, &di_prev),
+                tex_entry(3, &gb_pos_view),
+                tex_entry(4, &gb_norm_view),
+                tex_entry(5, &gb_albedo_view),
+                tex_entry(6, &gb_motion_view),
+                tex_entry(7, &raw_view),
+            ],
+        });
+
+        let restir_pt_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("restir_pt_bg"),
+            layout: &pipelines.restir_bgl,
+            entries: &[
+                buf_entry(0, &primary_hits),
+                buf_entry(1, &pt_curr),
+                buf_entry(2, &pt_prev),
+                tex_entry(3, &gb_pos_view),
+                tex_entry(4, &gb_norm_view),
+                tex_entry(5, &gb_albedo_view),
+                tex_entry(6, &gb_motion_view),
+                tex_entry(7, &raw_view),
+            ],
+        });
+
+        let make_denoise_bg = |label: &str,
+                               step_buf: &wgpu::Buffer,
+                               in_view: &wgpu::TextureView,
+                               accum_out: &wgpu::TextureView,
+                               hdr_out: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.denoise_bgl,
+                entries: &[
+                    buf_entry(0, frame_uniform_buf),
+                    buf_entry(1, step_buf),
+                    tex_entry(2, &gb_pos_view),
+                    tex_entry(3, &gb_norm_view),
+                    tex_entry(4, &gb_motion_view),
+                    tex_entry(5, &raw_view),
+                    tex_entry(6, in_view),
+                    tex_entry(7, accum_out),
+                    tex_entry(8, hdr_out),
+                ],
+            })
+        };
+
+        let accum_bg_0 = make_denoise_bg(
+            "accum_bg_0",
+            &atrous_step_bufs[0],
+            &accum_a_view,
+            &accum_b_view,
+            &hdr_a_view,
+        );
+        let accum_bg_1 = make_denoise_bg(
+            "accum_bg_1",
+            &atrous_step_bufs[0],
+            &accum_b_view,
+            &accum_a_view,
+            &hdr_a_view,
+        );
+
+        let mut atrous_bg_ab = Vec::with_capacity(MAX_ATROUS_ITERS);
+        let mut atrous_bg_ba = Vec::with_capacity(MAX_ATROUS_ITERS);
+        for (i, step_buf) in atrous_step_bufs.iter().enumerate() {
+            let accum_dummy = if i % 2 == 0 {
+                &accum_a_view
+            } else {
+                &accum_b_view
+            };
+            atrous_bg_ab.push(make_denoise_bg(
+                "atrous_ab",
+                step_buf,
+                &hdr_a_view,
+                accum_dummy,
+                &hdr_b_view,
+            ));
+            atrous_bg_ba.push(make_denoise_bg(
+                "atrous_ba",
+                step_buf,
+                &hdr_b_view,
+                accum_dummy,
+                &hdr_a_view,
+            ));
+        }
+
+        let tonemap_bg_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tonemap_bg_a"),
+            layout: &pipelines.tonemap_bgl,
+            entries: &[
+                buf_entry(0, frame_uniform_buf),
+                tex_entry(1, &hdr_a_view),
+                tex_entry(2, &display_view),
+            ],
+        });
+        let tonemap_bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tonemap_bg_b"),
+            layout: &pipelines.tonemap_bgl,
+            entries: &[
+                buf_entry(0, frame_uniform_buf),
+                tex_entry(1, &hdr_b_view),
+                tex_entry(2, &display_view),
+            ],
+        });
+
+        Self {
+            width,
+            height,
+            _primary_hits: primary_hits,
+            _di_curr: di_curr,
+            _di_prev: di_prev,
+            _pt_curr: pt_curr,
+            _pt_prev: pt_prev,
+            _gb_pos_depth: gb_pos_depth,
+            gb_norm_rough,
+            gb_albedo_metal,
+            _gb_motion_inst: gb_motion_inst,
+            _raw_radiance: raw_radiance,
+            _accum_a: accum_a,
+            _accum_b: accum_b,
+            hdr_a,
+            hdr_b,
+            _depth_tex: depth_tex,
+            depth_view,
+            display_tex,
+            display_view,
+            gbuffer_bg,
+            pathtrace_bg,
+            restir_di_bg,
+            restir_pt_bg,
+            accum_bg_0,
+            accum_bg_1,
+            atrous_bg_ab,
+            atrous_bg_ba,
+            tonemap_bg_a,
+            tonemap_bg_b,
+        }
+    }
+}
+
+/// GPU compute path tracer supporting Disney Principled BSDF, ReSTIR-DI, ReSTIR-PT,
+/// SVGF spatiotemporal denoising, and AgX/ACES/Reinhard tone mapping.
+pub struct PathTracerRenderer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter_name: String,
+    pipelines: RendererPipelines,
+
+    frame_uniform_buf: wgpu::Buffer,
+    raster_selection_buf: wgpu::Buffer,
+    atrous_step_bufs: Vec<wgpu::Buffer>,
+
+    vertices_buf: GrowableBuffer,
+    tri_indices_buf: GrowableBuffer,
+    blas_nodes_buf: GrowableBuffer,
+    tlas_nodes_buf: GrowableBuffer,
+    instances_buf: GrowableBuffer,
+    materials_buf: GrowableBuffer,
+    lights_buf: GrowableBuffer,
+    emissive_tris_buf: GrowableBuffer,
+    tex_rects_buf: GrowableBuffer,
+
+    atlas_tex: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
+    atlas_sampler: wgpu::Sampler,
+    scene_bg: wgpu::BindGroup,
+    raster_bg: wgpu::BindGroup,
+
+    targets: RenderTargets,
+
+    // Cached CPU scene geometry for incremental BLAS refitting & TLAS updates
+    cached_meshes: Vec<CachedMeshMeta>,
+    blases: Vec<Option<BlasData>>,
+    global_vertices: Vec<GpuVertex>,
+    global_tri_indices: Vec<u32>,
+    global_blas_nodes: Vec<GpuBvhNode>,
+    cached_materials: Vec<DisneyMaterial>,
+    cached_tex_count: usize,
+    raster_opaque_draws: Vec<(u32, u32)>,
+    raster_transparent_draws: Vec<(u32, u32)>,
+    selected_entity: Option<EntityId>,
+
+    // Counts & frame tracking
+    tlas_root_count: u32,
+    stats: RendererStats,
+    frame_index: u32,
+    accum_frames: u32,
+    accum_ping_pong: bool,
+    history_valid: bool,
+    last_camera: Option<CameraState>,
+    last_config: Option<RenderConfig>,
+
+    // Optional NVIDIA OptiX AI Denoiser bridge + staging readback buffers
+    optix_denoiser: Option<optix_denoiser::OptixDenoiserBackend>,
+    optix_staging: Option<OptixStaging>,
+    optix_init_failed: bool,
+}
+
+struct OptixStaging {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    beauty_buf: wgpu::Buffer,
+    albedo_buf: wgpu::Buffer,
+    normal_buf: wgpu::Buffer,
+    host_out: Vec<u8>,
+}
+
+impl OptixStaging {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (width * 16).div_ceil(align) * align;
+        let size = (padded_bpr as u64) * (height as u64);
+        let mk = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            width,
+            height,
+            padded_bpr,
+            beauty_buf: mk("optix_beauty_staging"),
+            albedo_buf: mk("optix_albedo_staging"),
+            normal_buf: mk("optix_normal_staging"),
+            host_out: vec![0u8; size as usize],
+        }
+    }
+}
+
+impl PathTracerRenderer {
+    /// Initializes a headless `wgpu` device (preferring discrete high-performance Vulkan GPUs)
+    /// and constructs a [`PathTracerRenderer`] targeting `(width, height)`.
+    pub fn new_headless(width: u32, height: u32) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("Failed to request GPU adapter: {e}"))?;
+
+        let info = adapter.get_info();
+        info!(
+            "PathTracerRenderer adapter: {} ({:?})",
+            info.name, info.backend
+        );
+
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("PathTracerDevice"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| format!("Failed to request GPU device: {e}"))?;
+
+        Self::new_with_device(Arc::new(device), Arc::new(queue), width, height)
+    }
+
+    /// Constructs a [`PathTracerRenderer`] sharing an existing `wgpu` [`Device`] and [`Queue`].
+    pub fn new_with_device(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let limits = device.limits();
+        if limits.max_storage_buffers_per_shader_stage < 12 {
+            return Err(format!(
+                "Device max_storage_buffers_per_shader_stage ({}) is below required 12",
+                limits.max_storage_buffers_per_shader_stage
+            ));
+        }
+
+        let width = width.max(1);
+        let height = height.max(1);
+        let info = device.adapter_info();
+        let adapter_name = if info.name.is_empty() {
+            "External GPU".to_string()
+        } else {
+            info.name
+        };
+
+        let pipelines = RendererPipelines::new(&device);
+
+        let frame_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame_uniforms"),
+            size: size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let raster_selection_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster_selection"),
+            size: size_of::<RasterSelectionUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &raster_selection_buf,
+            0,
+            bytemuck::bytes_of(&RasterSelectionUniform::default()),
+        );
+
+        let mut atrous_step_bufs = Vec::with_capacity(MAX_ATROUS_ITERS);
+        for i in 0..MAX_ATROUS_ITERS {
+            let params = AtrousParams {
+                step_size: 1u32 << i,
+                _pad: [0; 3],
+            };
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("atrous_params"),
+                size: size_of::<AtrousParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
+            atrous_step_bufs.push(buf);
+        }
+
+        let vertices_buf = GrowableBuffer::new::<GpuVertex>(
+            &device,
+            "vertices_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuVertex::default()],
+        );
+        let tri_indices_buf = GrowableBuffer::new::<u32>(
+            &device,
+            "tri_indices_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[0u32],
+        );
+        let blas_nodes_buf = GrowableBuffer::new::<GpuBvhNode>(
+            &device,
+            "blas_nodes_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuBvhNode::default()],
+        );
+        let tlas_nodes_buf = GrowableBuffer::new::<GpuBvhNode>(
+            &device,
+            "tlas_nodes_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuBvhNode::default()],
+        );
+        let instances_buf = GrowableBuffer::new::<GpuInstance>(
+            &device,
+            "instances_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuInstance::default()],
+        );
+        let materials_buf = GrowableBuffer::new::<GpuMaterial>(
+            &device,
+            "materials_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuMaterial::default()],
+        );
+        let lights_buf = GrowableBuffer::new::<GpuLight>(
+            &device,
+            "lights_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuLight::default()],
+        );
+        let emissive_tris_buf = GrowableBuffer::new::<GpuEmissiveTri>(
+            &device,
+            "emissive_tris_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuEmissiveTri::default()],
+        );
+        let tex_rects_buf = GrowableBuffer::new::<GpuTexRect>(
+            &device,
+            "tex_rects_buf",
+            wgpu::BufferUsages::STORAGE,
+            &[GpuTexRect {
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+            }],
+        );
+
+        let fallback_atlas = TextureAtlas::build(&[]);
+        let (atlas_tex, atlas_view) = upload_atlas_texture(&device, &queue, &fallback_atlas);
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("atlas_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let scene_bg = create_scene_bind_group(
+            &device,
+            &pipelines.scene_bgl,
+            &frame_uniform_buf,
+            &vertices_buf.buffer,
+            &tri_indices_buf.buffer,
+            &blas_nodes_buf.buffer,
+            &tlas_nodes_buf.buffer,
+            &instances_buf.buffer,
+            &materials_buf.buffer,
+            &lights_buf.buffer,
+            &emissive_tris_buf.buffer,
+            &tex_rects_buf.buffer,
+            &atlas_view,
+            &atlas_sampler,
+        );
+        let raster_bg = create_raster_bind_group(
+            &device,
+            &pipelines.raster_bgl,
+            &frame_uniform_buf,
+            &vertices_buf.buffer,
+            &tri_indices_buf.buffer,
+            &instances_buf.buffer,
+            &materials_buf.buffer,
+            &lights_buf.buffer,
+            &tex_rects_buf.buffer,
+            &atlas_view,
+            &atlas_sampler,
+            &raster_selection_buf,
+        );
+
+        let targets = RenderTargets::new(
+            &device,
+            &pipelines,
+            &frame_uniform_buf,
+            &atrous_step_bufs,
+            width,
+            height,
+        );
+
+        Ok(Self {
+            device,
+            queue,
+            adapter_name,
+            pipelines,
+            frame_uniform_buf,
+            raster_selection_buf,
+            atrous_step_bufs,
+            vertices_buf,
+            tri_indices_buf,
+            blas_nodes_buf,
+            tlas_nodes_buf,
+            instances_buf,
+            materials_buf,
+            lights_buf,
+            emissive_tris_buf,
+            tex_rects_buf,
+            atlas_tex,
+            atlas_view,
+            atlas_sampler,
+            scene_bg,
+            raster_bg,
+            targets,
+            cached_meshes: Vec::new(),
+            blases: Vec::new(),
+            global_vertices: Vec::new(),
+            global_tri_indices: Vec::new(),
+            global_blas_nodes: Vec::new(),
+            cached_materials: Vec::new(),
+            cached_tex_count: 0,
+            raster_opaque_draws: Vec::new(),
+            raster_transparent_draws: Vec::new(),
+            selected_entity: None,
+            tlas_root_count: 0,
+            stats: RendererStats::default(),
+            frame_index: 0,
+            accum_frames: 0,
+            accum_ping_pong: false,
+            history_valid: false,
+            last_camera: None,
+            last_config: None,
+            optix_denoiser: None,
+            optix_staging: None,
+            optix_init_failed: false,
+        })
+    }
+
+    /// Resizes internal G-buffers, reservoir buffers, and display texture, resetting accumulation.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.targets.width == width && self.targets.height == height {
+            return;
+        }
+        self.targets = RenderTargets::new(
+            &self.device,
+            &self.pipelines,
+            &self.frame_uniform_buf,
+            &self.atrous_step_bufs,
+            width,
+            height,
+        );
+        self.history_valid = false;
+        self.reset_accumulation();
+    }
+
+    /// Resets progressive accumulation and temporal history index.
+    pub fn reset_accumulation(&mut self) {
+        self.accum_frames = 0;
+    }
+
+    /// Sets the selected entity highlighted in Editor Rasterization mode.
+    pub fn set_selected_entity(&mut self, entity: Option<EntityId>) {
+        self.selected_entity = entity;
+    }
+
+    /// Synchronizes CPU [`SceneGraph`] meshes, materials, textures, lights, and BVHs with the GPU.
+    pub fn sync_scene(&mut self, scene: &SceneGraph, dirty_meshes: &[MeshId], full_rebuild: bool) {
+        let mut need_rebind = false;
+        let mut scene_changed = full_rebuild;
+
+        // Detect whether topology changed on any dirty mesh or mesh count changed.
+        let mut need_full_meshes = full_rebuild || self.cached_meshes.len() != scene.meshes.len();
+        if !need_full_meshes {
+            for &mid in dirty_meshes {
+                let idx = mid.0 as usize;
+                let Some(mesh) = scene.meshes.get(idx) else {
+                    continue;
+                };
+                let Some(meta) = self.cached_meshes.get(idx) else {
+                    need_full_meshes = true;
+                    break;
+                };
+                if mesh.vertices.len() as u32 != meta.vert_count
+                    || (mesh.indices.len() / 3) as u32 != meta.tri_count
+                {
+                    need_full_meshes = true;
+                    break;
+                }
+            }
+        }
+
+        if need_full_meshes {
+            scene_changed = true;
+
+            // Rebuild texture atlas if full_rebuild or texture count changed.
+            if full_rebuild || self.cached_tex_count != scene.textures.len() {
+                let atlas = TextureAtlas::build(&scene.textures);
+                let (tex, view) = upload_atlas_texture(&self.device, &self.queue, &atlas);
+                self.atlas_tex = tex;
+                self.atlas_view = view;
+                let _ = self.tex_rects_buf.upload(&self.device, &self.queue, &atlas.rects);
+                need_rebind = true;
+                self.cached_tex_count = scene.textures.len();
+            }
+
+            // Build BLAS per mesh and flatten into global vertex/index/node buffers.
+            self.cached_meshes.clear();
+            self.blases.clear();
+            self.global_vertices.clear();
+            self.global_tri_indices.clear();
+            self.global_blas_nodes.clear();
+
+            for mesh in &scene.meshes {
+                let vert_offset = self.global_vertices.len() as u32;
+                let vert_count = mesh.vertices.len() as u32;
+                let tri_offset = (self.global_tri_indices.len() / 3) as u32;
+                let blas_node_offset = self.global_blas_nodes.len() as u32;
+
+                for v in &mesh.vertices {
+                    self.global_vertices.push(GpuVertex {
+                        pos_u: [v.position[0], v.position[1], v.position[2], v.uv[0]],
+                        norm_v: [v.normal[0], v.normal[1], v.normal[2], v.uv[1]],
+                        tangent: v.tangent,
+                    });
+                }
+
+                let blas = build_blas(mesh);
+                let tri_count = blas.num_tris as u32;
+                let blas_node_count = blas.nodes.len() as u32;
+
+                for &local_idx in &blas.tri_indices {
+                    self.global_tri_indices.push(vert_offset + local_idx);
+                }
+                self.global_blas_nodes.extend_from_slice(&blas.nodes);
+
+                self.cached_meshes.push(CachedMeshMeta {
+                    vert_offset,
+                    vert_count,
+                    tri_offset,
+                    tri_count,
+                    blas_node_offset,
+                    blas_node_count,
+                });
+                self.blases.push(Some(blas));
+            }
+
+            need_rebind |= self
+                .vertices_buf
+                .upload(&self.device, &self.queue, &self.global_vertices);
+            need_rebind |=
+                self.tri_indices_buf
+                    .upload(&self.device, &self.queue, &self.global_tri_indices);
+            need_rebind |=
+                self.blas_nodes_buf
+                    .upload(&self.device, &self.queue, &self.global_blas_nodes);
+        } else if !dirty_meshes.is_empty() {
+            scene_changed = true;
+            for &mid in dirty_meshes {
+                let idx = mid.0 as usize;
+                let (Some(mesh), Some(meta), Some(Some(blas))) = (
+                    scene.meshes.get(idx),
+                    self.cached_meshes.get(idx),
+                    self.blases.get_mut(idx),
+                ) else {
+                    continue;
+                };
+
+                refit_blas(blas, mesh);
+
+                let v_start = meta.vert_offset as usize;
+                let v_end = v_start + meta.vert_count as usize;
+                for (local_i, v) in mesh.vertices.iter().enumerate() {
+                    self.global_vertices[v_start + local_i] = GpuVertex {
+                        pos_u: [v.position[0], v.position[1], v.position[2], v.uv[0]],
+                        norm_v: [v.normal[0], v.normal[1], v.normal[2], v.uv[1]],
+                        tangent: v.tangent,
+                    };
+                }
+                self.queue.write_buffer(
+                    &self.vertices_buf.buffer,
+                    (v_start * size_of::<GpuVertex>()) as u64,
+                    bytemuck::cast_slice(&self.global_vertices[v_start..v_end]),
+                );
+
+                let n_start = meta.blas_node_offset as usize;
+                let n_end = n_start + meta.blas_node_count as usize;
+                self.global_blas_nodes[n_start..n_end].copy_from_slice(&blas.nodes);
+                self.queue.write_buffer(
+                    &self.blas_nodes_buf.buffer,
+                    (n_start * size_of::<GpuBvhNode>()) as u64,
+                    bytemuck::cast_slice(&self.global_blas_nodes[n_start..n_end]),
+                );
+            }
+        }
+
+        // Update materials whenever changed.
+        if full_rebuild || self.cached_materials != scene.materials {
+            let gpu_mats: Vec<GpuMaterial> = if scene.materials.is_empty() {
+                vec![GpuMaterial::default()]
+            } else {
+                scene.materials.iter().map(pack_material).collect()
+            };
+            need_rebind |= self.materials_buf.upload(&self.device, &self.queue, &gpu_mats);
+            self.cached_materials = scene.materials.clone();
+            scene_changed = true;
+        }
+
+        // Collect active mesh instances & lights deterministically by EntityId.
+        let mut node_ids: Vec<_> = scene.nodes().keys().copied().collect();
+        node_ids.sort_unstable();
+
+        let mut gpu_instances = Vec::new();
+        let mut world_aabbs = Vec::new();
+        let mut gpu_lights = Vec::new();
+        let mut total_tris = 0_u32;
+
+        for eid in node_ids {
+            if !scene.is_effectively_enabled(eid) {
+                continue;
+            }
+            let Some(node) = scene.get(eid) else {
+                continue;
+            };
+
+            if let Some(mr) = node.mesh_renderer {
+                let mesh_idx = mr.dynamic_mesh.unwrap_or(mr.mesh_id).0 as usize;
+                if let (Some(meta), Some(Some(blas))) =
+                    (self.cached_meshes.get(mesh_idx), self.blases.get(mesh_idx))
+                {
+                    if meta.tri_count > 0 {
+                        let l2w = node.world_matrix;
+                        let prev_l2w = node.prev_world_matrix;
+                        if l2w != prev_l2w {
+                            scene_changed = true;
+                        }
+                        let w2l = l2w.inverse();
+                        let normal_mat = w2l.transpose();
+
+                        let mat_idx = (mr.material_id.0 as usize)
+                            .min(scene.materials.len().saturating_sub(1)) as u32;
+                        let is_emissive = scene
+                            .materials
+                            .get(mat_idx as usize)
+                            .map(|m| {
+                                let l = 0.2126 * m.emission[0]
+                                    + 0.7152 * m.emission[1]
+                                    + 0.0722 * m.emission[2];
+                                u32::from(m.emission_strength > 0.0 && l > 0.0)
+                            })
+                            .unwrap_or(0);
+
+                        gpu_instances.push(GpuInstance {
+                            local_to_world: l2w.to_cols_array_2d(),
+                            world_to_local: w2l.to_cols_array_2d(),
+                            normal_matrix: normal_mat.to_cols_array_2d(),
+                            prev_local_to_world: prev_l2w.to_cols_array_2d(),
+                            meta: [
+                                meta.blas_node_offset,
+                                meta.tri_offset,
+                                mat_idx,
+                                (eid.0 & 0xFFFF_FFFF) as u32,
+                            ],
+                            meta2: [
+                                (eid.0 >> 32) as u32,
+                                u32::from(mr.cast_shadows),
+                                is_emissive,
+                                mesh_idx as u32,
+                            ],
+                        });
+                        world_aabbs.push(if blas.aabb.is_valid() {
+                            blas.aabb.transform(l2w)
+                        } else {
+                            Aabb::empty()
+                        });
+                        total_tris = total_tris.saturating_add(meta.tri_count);
+                    }
+                }
+            }
+
+            if let Some(light) = node.light {
+                let world_pos = node.world_matrix.w_axis.truncate();
+                let world_dir = node
+                    .world_matrix
+                    .transform_vector3(Vec3::NEG_Z)
+                    .normalize_or(Vec3::NEG_Z);
+
+                let (kind_f, extra) = match light.kind {
+                    LightKind::Point => (0.0, [0.0; 4]),
+                    LightKind::Spot => (
+                        1.0,
+                        [light.inner_cone.cos(), light.outer_cone.cos(), 0.0, 0.0],
+                    ),
+                    LightKind::AreaQuad { width, height } => (
+                        2.0,
+                        [
+                            width.max(1e-4),
+                            height.max(1e-4),
+                            (width * height).max(1e-6),
+                            0.0,
+                        ],
+                    ),
+                    LightKind::Directional => (3.0, [0.0; 4]),
+                };
+
+                gpu_lights.push(GpuLight {
+                    pos_kind: [world_pos.x, world_pos.y, world_pos.z, kind_f],
+                    dir_range: [world_dir.x, world_dir.y, world_dir.z, light.range],
+                    color_intensity: [
+                        light.color[0],
+                        light.color[1],
+                        light.color[2],
+                        light.intensity,
+                    ],
+                    extra,
+                });
+            }
+        }
+
+        let tlas_nodes = build_tlas(&mut gpu_instances, &world_aabbs);
+        let inst_mesh_indices: Vec<usize> =
+            gpu_instances.iter().map(|i| i.meta2[3] as usize).collect();
+
+        self.raster_opaque_draws.clear();
+        self.raster_transparent_draws.clear();
+        for (inst_idx, inst) in gpu_instances.iter().enumerate() {
+            let mesh_idx = inst.meta2[3] as usize;
+            let mat_idx = inst.meta[2] as usize;
+            let is_transparent = scene
+                .materials
+                .get(mat_idx)
+                .is_some_and(|m| m.transmission > 0.05);
+            if let Some(meta) = self.cached_meshes.get(mesh_idx) {
+                if meta.tri_count > 0 {
+                    let item = (inst_idx as u32, meta.tri_count * 3);
+                    if is_transparent {
+                        self.raster_transparent_draws.push(item);
+                    } else {
+                        self.raster_opaque_draws.push(item);
+                    }
+                }
+            }
+        }
+
+        let emissive_tris = build_emissive_table(
+            &gpu_instances,
+            &self.blases,
+            &inst_mesh_indices,
+            &self.global_vertices,
+            &self.global_tri_indices,
+            &scene.materials,
+        );
+
+        let num_instances = gpu_instances.len() as u32;
+        let num_lights = gpu_lights.len() as u32;
+        let num_emissive = emissive_tris.len() as u32;
+        if self.stats.instances != num_instances || self.stats.lights != num_lights {
+            scene_changed = true;
+        }
+
+        self.tlas_root_count = if num_instances > 0 { 1 } else { 0 };
+        need_rebind |= self
+            .tlas_nodes_buf
+            .upload(&self.device, &self.queue, &tlas_nodes);
+        need_rebind |= self
+            .instances_buf
+            .upload(&self.device, &self.queue, &gpu_instances);
+        need_rebind |= self
+            .lights_buf
+            .upload(&self.device, &self.queue, &gpu_lights);
+        need_rebind |= self
+            .emissive_tris_buf
+            .upload(&self.device, &self.queue, &emissive_tris);
+
+        if need_rebind {
+            self.scene_bg = create_scene_bind_group(
+                &self.device,
+                &self.pipelines.scene_bgl,
+                &self.frame_uniform_buf,
+                &self.vertices_buf.buffer,
+                &self.tri_indices_buf.buffer,
+                &self.blas_nodes_buf.buffer,
+                &self.tlas_nodes_buf.buffer,
+                &self.instances_buf.buffer,
+                &self.materials_buf.buffer,
+                &self.lights_buf.buffer,
+                &self.emissive_tris_buf.buffer,
+                &self.tex_rects_buf.buffer,
+                &self.atlas_view,
+                &self.atlas_sampler,
+            );
+            self.raster_bg = create_raster_bind_group(
+                &self.device,
+                &self.pipelines.raster_bgl,
+                &self.frame_uniform_buf,
+                &self.vertices_buf.buffer,
+                &self.tri_indices_buf.buffer,
+                &self.instances_buf.buffer,
+                &self.materials_buf.buffer,
+                &self.lights_buf.buffer,
+                &self.tex_rects_buf.buffer,
+                &self.atlas_view,
+                &self.atlas_sampler,
+                &self.raster_selection_buf,
+            );
+        }
+
+        self.stats.triangles = total_tris;
+        self.stats.instances = num_instances;
+        self.stats.lights = num_lights;
+        self.stats.emissive_tris = num_emissive;
+
+        if full_rebuild {
+            self.history_valid = false;
+        }
+        if scene_changed {
+            self.reset_accumulation();
+        }
+    }
+
+    /// Encodes a full path-tracing, ReSTIR, denoising, and tone-mapping frame into `encoder`.
+    pub fn render_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &CameraState,
+        prev_camera: &CameraState,
+        config: &RenderConfig,
+    ) {
+        if self.last_camera.as_ref() != Some(camera) || camera != prev_camera {
+            self.reset_accumulation();
+        }
+        if let Some(prev_cfg) = &self.last_config {
+            if prev_cfg.viewport_mode != config.viewport_mode
+                || prev_cfg.integrator != config.integrator
+                || prev_cfg.restir_temporal != config.restir_temporal
+                || prev_cfg.effective_denoiser() != config.effective_denoiser()
+            {
+                self.history_valid = false;
+            }
+            if prev_cfg != config {
+                self.reset_accumulation();
+            }
+        }
+
+        let w = self.targets.width;
+        let h = self.targets.height;
+        let denoiser_mode = config.effective_denoiser();
+        let denoiser_enabled = denoiser_mode != DenoiserMode::Off;
+
+        let (jitter_x, jitter_y) = if config.progressive_accumulate || denoiser_enabled {
+            (
+                halton(self.frame_index + 1, 2) - 0.5,
+                halton(self.frame_index + 1, 3) - 0.5,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let elev = config.sun_elevation_deg.to_radians();
+        let azim = config.sun_azimuth_deg.to_radians();
+        let sun_dir = Vec3::new(
+            elev.cos() * azim.cos(),
+            elev.sin(),
+            elev.cos() * azim.sin(),
+        )
+        .normalize_or(Vec3::Y);
+
+        let integrator_id = match config.integrator {
+            IntegratorMode::ReStirPT => 0u32,
+            IntegratorMode::ReStirDI => 1u32,
+            IntegratorMode::PathTracingNEE => 2u32,
+            IntegratorMode::PurePathTracing => 3u32,
+        };
+        let tonemap_id = match config.tonemap {
+            ToneMapMode::AgX => 0.0,
+            ToneMapMode::AcesFilmic => 1.0,
+            ToneMapMode::Reinhard => 2.0,
+        };
+
+        let cam_fwd = camera.forward();
+        let cam_right = camera.right();
+        let cam_up = camera.up_vec();
+        let view_proj = camera.view_proj_matrix();
+        let inv_view_proj = view_proj.inverse();
+        let prev_view_proj = prev_camera.view_proj_matrix();
+
+        let uniforms = FrameUniforms {
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            camera_forward: [cam_fwd.x, cam_fwd.y, cam_fwd.z, 0.0],
+            camera_right: [cam_right.x, cam_right.y, cam_right.z, camera.aspect],
+            camera_up: [cam_up.x, cam_up.y, cam_up.z, (0.5 * camera.fov_y_rad).tan()],
+            prev_view_proj: prev_view_proj.to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            dims_frame: [w, h, self.frame_index, self.accum_frames],
+            pt_params: [
+                config.max_bounces.max(1),
+                config.spp_per_frame.max(1),
+                integrator_id,
+                config.restir_m_cap.max(1),
+            ],
+            pt_flags: [
+                u32::from(config.restir_temporal),
+                u32::from(config.restir_spatial),
+                config.restir_spatial_taps,
+                config.denoise_iterations.min(MAX_ATROUS_ITERS as u32),
+            ],
+            pt_floats: [
+                config.restir_spatial_radius,
+                config.firefly_clamp,
+                config.exposure,
+                tonemap_id,
+            ],
+            sun_dir_elev: [sun_dir.x, sun_dir.y, sun_dir.z, config.sun_intensity],
+            sky_dof: [
+                config.sky_intensity,
+                config.dof_aperture,
+                config.dof_focus_dist,
+                if config.russian_roulette { 1.0 } else { 0.0 },
+            ],
+            counts: [
+                self.stats.instances,
+                self.stats.lights,
+                self.stats.emissive_tris,
+                self.tlas_root_count,
+            ],
+            jitter_flags: [
+                jitter_x,
+                jitter_y,
+                if denoiser_enabled { 1.0 } else { 0.0 },
+                if config.progressive_accumulate { 1.0 } else { 0.0 },
+            ],
+            history_flags: [u32::from(self.history_valid), 0, 0, 0],
+        };
+
+        self.queue
+            .write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        if config.viewport_mode == ViewportRenderMode::Raster {
+            let sel = match self.selected_entity {
+                Some(eid) => RasterSelectionUniform {
+                    selected_entity_low: (eid.0 & 0xFFFF_FFFF) as u32,
+                    selected_entity_high: (eid.0 >> 32) as u32,
+                    has_selection: 1,
+                    _pad: 0,
+                },
+                None => RasterSelectionUniform::default(),
+            };
+            self.queue
+                .write_buffer(&self.raster_selection_buf, 0, bytemuck::bytes_of(&sel));
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("editor_raster_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.display_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.raster_bg, &[]);
+                pass.set_pipeline(&self.pipelines.raster_sky);
+                pass.draw(0..3, 0..1);
+
+                pass.set_pipeline(&self.pipelines.raster_mesh);
+                for &(inst_idx, vert_count) in &self.raster_opaque_draws {
+                    pass.draw(0..vert_count, inst_idx..(inst_idx + 1));
+                }
+                if !self.raster_transparent_draws.is_empty() {
+                    pass.set_pipeline(&self.pipelines.raster_mesh_transparent);
+                    for &(inst_idx, vert_count) in &self.raster_transparent_draws {
+                        pass.draw(0..vert_count, inst_idx..(inst_idx + 1));
+                    }
+                }
+            }
+
+            self.frame_index = self.frame_index.wrapping_add(1);
+            self.accum_frames = 0;
+            self.history_valid = false;
+            self.stats.accum_frames = 0;
+            self.last_camera = Some(*camera);
+            self.last_config = Some(config.clone());
+            return;
+        }
+
+        let wg_x = w.div_ceil(8);
+        let wg_y = h.div_ceil(8);
+        let accum_bg = if self.accum_ping_pong {
+            &self.targets.accum_bg_1
+        } else {
+            &self.targets.accum_bg_0
+        };
+        let mut final_hdr_is_b = false;
+
+        let try_optix = denoiser_mode == DenoiserMode::OptixAi && !self.optix_init_failed;
+        let mut optix_completed = false;
+
+        if try_optix {
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = (w * 16).div_ceil(align) * align;
+
+            let init_res: Result<(), String> = (|| {
+                if self.optix_denoiser.is_none() {
+                    self.optix_denoiser = Some(optix_denoiser::OptixDenoiserBackend::new(
+                        w,
+                        h,
+                        padded_bpr,
+                    )?);
+                } else if let Some(ref mut optix) = self.optix_denoiser {
+                    optix.resize(w, h, padded_bpr)?;
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = init_res {
+                warn!("OptiX AI Denoiser init/resize failed; falling back to SVGF: {err}");
+                self.optix_init_failed = true;
+                self.optix_denoiser = None;
+            } else {
+                let need_staging = self
+                    .optix_staging
+                    .as_ref()
+                    .is_none_or(|s| s.width != w || s.height != h);
+                if need_staging {
+                    self.optix_staging = Some(OptixStaging::new(&self.device, w, h));
+                }
+
+                let mut pre_encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("optix_pre_denoise_encoder"),
+                        });
+                self.encode_gbuffer_and_integrator(&mut pre_encoder, config, wg_x, wg_y);
+                {
+                    let mut pass = pre_encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("accum_progressive_optix"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.accum_progressive);
+                    pass.set_bind_group(0, accum_bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+
+                let staging = self.optix_staging.as_mut().unwrap();
+                let copy_extent = wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                };
+                for (tex, dst_buf) in [
+                    (&self.targets.hdr_a, &staging.beauty_buf),
+                    (&self.targets.gb_albedo_metal, &staging.albedo_buf),
+                    (&self.targets.gb_norm_rough, &staging.normal_buf),
+                ] {
+                    pre_encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: dst_buf,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(staging.padded_bpr),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        copy_extent,
+                    );
+                }
+                self.queue.submit(Some(pre_encoder.finish()));
+
+                let (tx0, rx0) = std::sync::mpsc::channel();
+                let (tx1, rx1) = std::sync::mpsc::channel();
+                let (tx2, rx2) = std::sync::mpsc::channel();
+                staging
+                    .beauty_buf
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx0.send(r);
+                    });
+                staging
+                    .albedo_buf
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx1.send(r);
+                    });
+                staging
+                    .normal_buf
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx2.send(r);
+                    });
+
+                let run_res: Result<(), String> = (|| {
+                    self.device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .map_err(|e| format!("GPU poll failed during OptiX readback: {e}"))?;
+                    rx0.recv()
+                        .map_err(|e| format!("OptiX beauty map channel error: {e}"))?
+                        .map_err(|e| format!("OptiX beauty map failed: {e}"))?;
+                    rx1.recv()
+                        .map_err(|e| format!("OptiX albedo map channel error: {e}"))?
+                        .map_err(|e| format!("OptiX albedo map failed: {e}"))?;
+                    rx2.recv()
+                        .map_err(|e| format!("OptiX normal map channel error: {e}"))?
+                        .map_err(|e| format!("OptiX normal map failed: {e}"))?;
+
+                    let b_view = staging
+                        .beauty_buf
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|e| format!("beauty range: {e}"))?;
+                    let a_view = staging
+                        .albedo_buf
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|e| format!("albedo range: {e}"))?;
+                    let n_view = staging
+                        .normal_buf
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|e| format!("normal range: {e}"))?;
+
+                    let optix = self.optix_denoiser.as_mut().unwrap();
+                    optix.denoise_rgba32f(
+                        &b_view,
+                        &a_view,
+                        &n_view,
+                        cam_right,
+                        cam_up,
+                        cam_fwd,
+                        &mut staging.host_out,
+                    )
+                })();
+
+                staging.beauty_buf.unmap();
+                staging.albedo_buf.unmap();
+                staging.normal_buf.unmap();
+
+                match run_res {
+                    Ok(()) => {
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.targets.hdr_b,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &staging.host_out,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(staging.padded_bpr),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        final_hdr_is_b = true;
+                        optix_completed = true;
+                    }
+                    Err(err) => {
+                        warn!("OptiX AI Denoiser execution failed; falling back to SVGF: {err}");
+                        self.optix_init_failed = true;
+                        self.optix_denoiser = None;
+                    }
+                }
+            }
+        }
+
+        if !optix_completed {
+            self.encode_gbuffer_and_integrator(encoder, config, wg_x, wg_y);
+
+            if denoiser_mode != DenoiserMode::Off {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("denoise_temporal"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.denoise_temporal);
+                    pass.set_bind_group(0, accum_bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+
+                let iters = (config.denoise_iterations as usize).min(MAX_ATROUS_ITERS);
+                for i in 0..iters {
+                    let bg = if i % 2 == 0 {
+                        &self.targets.atrous_bg_ab[i]
+                    } else {
+                        &self.targets.atrous_bg_ba[i]
+                    };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("denoise_atrous"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.denoise_atrous);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    final_hdr_is_b = !final_hdr_is_b;
+                }
+            } else {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("accum_progressive"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.accum_progressive);
+                pass.set_bind_group(0, accum_bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+
+        self.accum_ping_pong = !self.accum_ping_pong;
+
+        // 4. Tone mapping pass
+        let tonemap_bg = if final_hdr_is_b {
+            &self.targets.tonemap_bg_b
+        } else {
+            &self.targets.tonemap_bg_a
+        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tonemap_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.tonemap);
+            pass.set_bind_group(0, tonemap_bg, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.accum_frames = self.accum_frames.saturating_add(1);
+        self.history_valid = true;
+        self.stats.accum_frames = self.accum_frames;
+        self.last_camera = Some(*camera);
+        self.last_config = Some(config.clone());
+    }
+
+    /// Returns `true` if NVIDIA CUDA + OptiX AI Denoiser libraries are loadable on this host.
+    pub fn is_optix_available() -> bool {
+        optix_denoiser::is_optix_runtime_available()
+    }
+
+    /// Returns `true` if this renderer currently has an active OptiX AI Denoiser instance.
+    pub fn is_optix_active(&self) -> bool {
+        self.optix_denoiser.is_some() && !self.optix_init_failed
+    }
+
+    fn encode_gbuffer_and_integrator(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        config: &RenderConfig,
+        wg_x: u32,
+        wg_y: u32,
+    ) {
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gbuffer_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.gbuffer);
+            pass.set_bind_group(0, &self.scene_bg, &[]);
+            pass.set_bind_group(1, &self.targets.gbuffer_bg, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        match config.integrator {
+            IntegratorMode::PurePathTracing => {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pt_pure_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.pt_pure);
+                pass.set_bind_group(0, &self.scene_bg, &[]);
+                pass.set_bind_group(1, &self.targets.pathtrace_bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            IntegratorMode::PathTracingNEE => {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pt_nee_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.pt_nee);
+                pass.set_bind_group(0, &self.scene_bg, &[]);
+                pass.set_bind_group(1, &self.targets.pathtrace_bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            IntegratorMode::ReStirDI => {
+                for (label, pipeline) in [
+                    ("restir_di_initial", &self.pipelines.restir_di_initial),
+                    ("restir_di_temporal", &self.pipelines.restir_di_temporal),
+                    ("restir_di_spatial_shade", &self.pipelines.restir_di_spatial_shade),
+                ] {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_di_bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+            }
+            IntegratorMode::ReStirPT => {
+                for (label, pipeline) in [
+                    ("restir_pt_initial", &self.pipelines.restir_pt_initial),
+                    ("restir_pt_temporal", &self.pipelines.restir_pt_temporal),
+                    ("restir_pt_spatial_shade", &self.pipelines.restir_pt_spatial_shade),
+                ] {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+            }
+        }
+    }
+
+    /// Returns a view of the final tone-mapped `Rgba8Unorm` display texture.
+    pub fn output_texture_view(&self) -> &wgpu::TextureView {
+        &self.targets.display_view
+    }
+
+    /// Returns the final tone-mapped `Rgba8Unorm` display texture.
+    pub fn output_texture(&self) -> &wgpu::Texture {
+        &self.targets.display_tex
+    }
+
+    /// Reads back the current `Rgba8Unorm` output texture synchronously into CPU memory.
+    pub fn readback_rgba8(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let w = self.targets.width;
+        let h = self.targets.height;
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = (padded_bpr as u64) * (h as u64);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_staging"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback_encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.targets.display_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU poll failed during readback: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("Failed to receive map_async callback: {e}"))?
+            .map_err(|e| format!("Staging buffer map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("Failed to map staging buffer range: {e}"))?;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h as usize {
+            let src_off = row * padded_bpr as usize;
+            let dst_off = row * unpadded_bpr as usize;
+            pixels[dst_off..dst_off + unpadded_bpr as usize]
+                .copy_from_slice(&mapped[src_off..src_off + unpadded_bpr as usize]);
+        }
+        drop(mapped);
+        staging.unmap();
+
+        Ok((w, h, pixels))
+    }
+
+    /// Reads back the current output image and saves it as a PNG file to `path`.
+    pub fn readback_png(&self, path: &Path) -> Result<(), String> {
+        let (w, h, rgba) = self.readback_rgba8()?;
+        image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8)
+            .map_err(|e| format!("Failed to save PNG to {}: {e}", path.display()))
+    }
+
+    /// Returns the name of the active GPU adapter.
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Returns current scene and accumulation statistics.
+    pub fn stats(&self) -> RendererStats {
+        self.stats
+    }
+
+    /// Returns the underlying `wgpu::Device`.
+    pub fn device(&self) -> &Arc<wgpu::Device> {
+        &self.device
+    }
+
+    /// Returns the underlying `wgpu::Queue`.
+    pub fn queue(&self) -> &Arc<wgpu::Queue> {
+        &self.queue
+    }
+
+    /// Returns the current render target dimensions `(width, height)`.
+    pub fn size(&self) -> (u32, u32) {
+        (self.targets.width, self.targets.height)
+    }
+}
+
+fn pack_material(m: &DisneyMaterial) -> GpuMaterial {
+    GpuMaterial {
+        base_color_metallic: [m.base_color[0], m.base_color[1], m.base_color[2], m.metallic],
+        rough_sub_spec_spectint: [m.roughness, m.subsurface, m.specular, m.specular_tint],
+        aniso_sheen_sheentint_coat: [m.anisotropic, m.sheen, m.sheen_tint, m.clearcoat],
+        coatrough_ior_trans_normscale: [
+            m.clearcoat_roughness,
+            m.ior,
+            m.transmission,
+            m.normal_scale,
+        ],
+        emission_strength: [m.emission[0], m.emission[1], m.emission[2], m.emission_strength],
+        tex_indices: [
+            m.base_color_tex.map(|t| t.0 as i32).unwrap_or(-1),
+            m.normal_tex.map(|t| t.0 as i32).unwrap_or(-1),
+            m.metallic_roughness_tex.map(|t| t.0 as i32).unwrap_or(-1),
+            m.emissive_tex.map(|t| t.0 as i32).unwrap_or(-1),
+        ],
+    }
+}
+
+fn halton(mut index: u32, base: u32) -> f32 {
+    let mut f = 1.0_f32;
+    let mut r = 0.0_f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+fn create_rw_storage_buf(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(64),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_rgba32f_tex(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn upload_atlas_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    atlas: &TextureAtlas,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("atlas_tex"),
+        size: wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &atlas.rgba8,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(atlas.width * 4),
+            rows_per_image: Some(atlas.height),
+        },
+        wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn buf_entry(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buf.as_entire_binding(),
+    }
+}
+
+fn tex_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_scene_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_uniforms: &wgpu::Buffer,
+    vertices: &wgpu::Buffer,
+    tri_indices: &wgpu::Buffer,
+    blas_nodes: &wgpu::Buffer,
+    tlas_nodes: &wgpu::Buffer,
+    instances: &wgpu::Buffer,
+    materials: &wgpu::Buffer,
+    lights: &wgpu::Buffer,
+    emissive_tris: &wgpu::Buffer,
+    tex_rects: &wgpu::Buffer,
+    atlas_view: &wgpu::TextureView,
+    atlas_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene_bg"),
+        layout,
+        entries: &[
+            buf_entry(0, frame_uniforms),
+            buf_entry(1, vertices),
+            buf_entry(2, tri_indices),
+            buf_entry(3, blas_nodes),
+            buf_entry(4, tlas_nodes),
+            buf_entry(5, instances),
+            buf_entry(6, materials),
+            buf_entry(7, lights),
+            buf_entry(8, emissive_tris),
+            buf_entry(9, tex_rects),
+            tex_entry(10, atlas_view),
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::Sampler(atlas_sampler),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_raster_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_uniforms: &wgpu::Buffer,
+    vertices: &wgpu::Buffer,
+    tri_indices: &wgpu::Buffer,
+    instances: &wgpu::Buffer,
+    materials: &wgpu::Buffer,
+    lights: &wgpu::Buffer,
+    tex_rects: &wgpu::Buffer,
+    atlas_view: &wgpu::TextureView,
+    atlas_sampler: &wgpu::Sampler,
+    selection: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("raster_bg"),
+        layout,
+        entries: &[
+            buf_entry(0, frame_uniforms),
+            buf_entry(1, vertices),
+            buf_entry(2, tri_indices),
+            buf_entry(3, instances),
+            buf_entry(4, materials),
+            buf_entry(5, lights),
+            buf_entry(6, tex_rects),
+            tex_entry(7, atlas_view),
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(atlas_sampler),
+            },
+            buf_entry(9, selection),
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::{LightData, Transform};
+    use scene::{create_cube, create_plane, create_uv_sphere};
+
+    fn build_test_cornell_scene() -> SceneGraph {
+        let mut scene = SceneGraph::new();
+        let floor_mesh = scene.add_mesh(create_plane(10.0, 10.0, 2));
+        let sphere_mesh = scene.add_mesh(create_uv_sphere(0.8, 24, 16));
+        let cube_mesh = scene.add_mesh(create_cube(1.2));
+        let lamp_mesh = scene.add_mesh(create_plane(1.5, 1.5, 1));
+
+        let floor_mat = scene.add_material(DisneyMaterial {
+            name: "Floor".into(),
+            base_color: [0.75, 0.72, 0.68],
+            roughness: 0.75,
+            ..Default::default()
+        });
+        let glass_mat = scene.add_material(DisneyMaterial::crystal_glass());
+        let gold_mat = scene.add_material(DisneyMaterial::gold());
+        let lamp_mat = scene.add_material(DisneyMaterial::emissive_lantern([1.0, 0.9, 0.75], 12.0));
+
+        let floor = scene.create_node("Floor", None);
+        scene.get_mut(floor).unwrap().mesh_renderer = Some(scene::MeshRendererComp {
+            mesh_id: floor_mesh,
+            material_id: floor_mat,
+            cast_shadows: true,
+            dynamic_mesh: None,
+        });
+
+        let glass = scene.create_node("GlassSphere", None);
+        {
+            let n = scene.get_mut(glass).unwrap();
+            n.local_transform = Transform::from_position(Vec3::new(-1.1, 0.85, 0.0));
+            n.mesh_renderer = Some(scene::MeshRendererComp {
+                mesh_id: sphere_mesh,
+                material_id: glass_mat,
+                cast_shadows: true,
+                dynamic_mesh: None,
+            });
+        }
+
+        let gold = scene.create_node("GoldCube", None);
+        {
+            let n = scene.get_mut(gold).unwrap();
+            n.local_transform = Transform::from_position(Vec3::new(1.1, 0.6, -0.3));
+            n.mesh_renderer = Some(scene::MeshRendererComp {
+                mesh_id: cube_mesh,
+                material_id: gold_mat,
+                cast_shadows: true,
+                dynamic_mesh: None,
+            });
+        }
+
+        let lamp = scene.create_node("CeilingLamp", None);
+        {
+            let n = scene.get_mut(lamp).unwrap();
+            n.local_transform = Transform::from_trs(
+                Vec3::new(0.0, 3.8, 0.0),
+                glam::Quat::from_rotation_x(std::f32::consts::PI),
+                Vec3::ONE,
+            );
+            n.mesh_renderer = Some(scene::MeshRendererComp {
+                mesh_id: lamp_mesh,
+                material_id: lamp_mat,
+                cast_shadows: false,
+                dynamic_mesh: None,
+            });
+        }
+
+        let point_light = scene.create_node("FillLight", None);
+        {
+            let n = scene.get_mut(point_light).unwrap();
+            n.local_transform = Transform::from_position(Vec3::new(0.0, 3.0, 2.0));
+            n.light = Some(LightData {
+                kind: LightKind::Point,
+                color: [1.0, 0.95, 0.9],
+                intensity: 15.0,
+                range: 20.0,
+                ..Default::default()
+            });
+        }
+
+        scene.propagate_transforms();
+        scene.sync_prev_transforms();
+        scene
+    }
+
+    #[test]
+    fn shaders_compile_and_headless_gpu_smoke_all_integrators() {
+        let mut renderer = PathTracerRenderer::new_headless(128, 128)
+            .expect("Headless Vulkan/GPU adapter should initialize");
+        assert!(!renderer.adapter_name().is_empty());
+
+        let scene = build_test_cornell_scene();
+        renderer.sync_scene(&scene, &[], true);
+        let stats = renderer.stats();
+        assert!(stats.triangles > 100);
+        assert_eq!(stats.instances, 4);
+        assert_eq!(stats.lights, 1);
+        assert!(stats.emissive_tris >= 2);
+
+        let camera = CameraState {
+            position: Vec3::new(0.0, 1.8, 5.0),
+            target: Vec3::new(0.0, 0.8, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 45.0_f32.to_radians(),
+            aspect: 1.0,
+            near: 0.05,
+            far: 200.0,
+        };
+
+        let mut mean_lumas = Vec::new();
+        for mode in [
+            IntegratorMode::PathTracingNEE,
+            IntegratorMode::ReStirDI,
+            IntegratorMode::ReStirPT,
+            IntegratorMode::PurePathTracing,
+        ] {
+            renderer.reset_accumulation();
+            let config = RenderConfig {
+                integrator: mode,
+                max_bounces: 4,
+                spp_per_frame: 1,
+                enable_denoiser: mode != IntegratorMode::PurePathTracing,
+                denoise_iterations: 2,
+                ..Default::default()
+            };
+
+            for _ in 0..4 {
+                let mut encoder = renderer
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("test_frame"),
+                    });
+                renderer.render_frame(&mut encoder, &camera, &camera, &config);
+                renderer.queue().submit(Some(encoder.finish()));
+            }
+
+            let (w, h, rgba) = renderer.readback_rgba8().expect("readback_rgba8");
+            assert_eq!(w, 128);
+            assert_eq!(h, 128);
+            assert_eq!(rgba.len(), 128 * 128 * 4);
+
+            let mut non_black = 0usize;
+            let mut min_luma = 255u8;
+            let mut max_luma = 0u8;
+            let mut sum_luma = 0u64;
+            for px in rgba.as_chunks::<4>().0 {
+                let luma = ((px[0] as u32 + px[1] as u32 + px[2] as u32) / 3) as u8;
+                if luma > 5 {
+                    non_black += 1;
+                }
+                sum_luma += luma as u64;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                assert_eq!(px[3], 255);
+            }
+
+            let mean = sum_luma as f64 / (128.0 * 128.0);
+            mean_lumas.push((mode, mean));
+            assert!(
+                non_black > (128 * 128) / 2,
+                "{mode:?}: expected >50% non-black pixels, got {non_black}"
+            );
+            assert!(
+                max_luma.saturating_sub(min_luma) > 25,
+                "{mode:?}: expected varied pixel brightness, got range {min_luma}..{max_luma}"
+            );
+        }
+
+        // Verify PathTracingNEE, ReSTIRDI, and ReSTIRPT agree closely in average brightness.
+        let nee_mean = mean_lumas[0].1;
+        let di_mean = mean_lumas[1].1;
+        let pt_mean = mean_lumas[2].1;
+        assert!(
+            (di_mean - nee_mean).abs() / nee_mean.max(1.0) < 0.45,
+            "ReSTIR-DI mean ({di_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
+        );
+        assert!(
+            (pt_mean - nee_mean).abs() / nee_mean.max(1.0) < 0.45,
+            "ReSTIR-PT mean ({pt_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
+        );
+    }
+
+    #[test]
+    fn gpu_resize_refit_textures_tonemappers_and_png() {
+        let mut renderer = PathTracerRenderer::new_headless(96, 96).expect("headless init");
+        let mut scene = build_test_cornell_scene();
+
+        // Attach procedural base_color + normal textures to floor material
+        let checker_tex = scene.add_texture(engine_core::TextureData {
+            name: "Checker".into(),
+            width: 8,
+            height: 8,
+            rgba8: (0..64)
+                .flat_map(|i| {
+                    let c = if ((i / 8) + (i % 8)) % 2 == 0 { 220 } else { 80 };
+                    [c, c, c, 255]
+                })
+                .collect(),
+            srgb: true,
+        });
+        let flat_normal = scene.add_texture(engine_core::TextureData {
+            name: "FlatNormal".into(),
+            width: 4,
+            height: 4,
+            rgba8: [128, 128, 255, 255].repeat(16),
+            srgb: false,
+        });
+        {
+            let floor_mat = scene.get_material_mut(engine_core::MaterialId(0)).unwrap();
+            floor_mat.base_color_tex = Some(checker_tex);
+            floor_mat.normal_tex = Some(flat_normal);
+        }
+
+        renderer.sync_scene(&scene, &[], true);
+        renderer.resize(64, 64);
+        assert_eq!(renderer.size(), (64, 64));
+
+        // Deform sphere vertices & test incremental dirty_meshes refit
+        let sphere_id = engine_core::MeshId(1);
+        for v in &mut scene.get_mesh_mut(sphere_id).unwrap().vertices {
+            v.position[1] *= 1.15;
+        }
+        renderer.sync_scene(&scene, &[sphere_id], false);
+
+        let camera = CameraState {
+            position: Vec3::new(0.0, 1.8, 5.0),
+            target: Vec3::new(0.0, 0.8, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 45.0_f32.to_radians(),
+            aspect: 1.0,
+            near: 0.05,
+            far: 200.0,
+        };
+
+        for tm in [ToneMapMode::AgX, ToneMapMode::AcesFilmic, ToneMapMode::Reinhard] {
+            let cfg = RenderConfig {
+                integrator: IntegratorMode::ReStirPT,
+                tonemap: tm,
+                enable_denoiser: false,
+                progressive_accumulate: true,
+                ..Default::default()
+            };
+            let mut enc = renderer
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            renderer.render_frame(&mut enc, &camera, &camera, &cfg);
+            renderer.queue().submit(Some(enc.finish()));
+            let (w, h, data) = renderer.readback_rgba8().unwrap();
+            assert_eq!((w, h), (64, 64));
+            assert!(data.iter().any(|&b| b > 10));
+        }
+
+        let tmp_png = std::env::temp_dir().join(format!("pathgame_test_{}.png", std::process::id()));
+        renderer.readback_png(&tmp_png).expect("readback_png");
+        let meta = std::fs::metadata(&tmp_png).unwrap();
+        assert!(meta.len() > 100);
+        let _ = std::fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn gpu_raster_mode_renders_varied_non_black_pixels() {
+        let mut renderer = PathTracerRenderer::new_headless(128, 128).expect("headless init");
+        let scene = build_test_cornell_scene();
+        renderer.sync_scene(&scene, &[], true);
+        let first_id = scene.roots().first().copied();
+        renderer.set_selected_entity(first_id);
+
+        let camera = CameraState {
+            position: Vec3::new(0.0, 2.0, 5.5),
+            target: Vec3::new(0.0, 0.8, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 45.0_f32.to_radians(),
+            aspect: 1.0,
+            near: 0.05,
+            far: 200.0,
+        };
+        let cfg = RenderConfig {
+            viewport_mode: ViewportRenderMode::Raster,
+            ..Default::default()
+        };
+
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        renderer.render_frame(&mut enc, &camera, &camera, &cfg);
+        renderer.queue().submit(Some(enc.finish()));
+
+        let (w, h, rgba) = renderer.readback_rgba8().expect("readback raster");
+        assert_eq!((w, h), (128, 128));
+        assert_eq!(renderer.stats().accum_frames, 0);
+
+        let mut non_black = 0usize;
+        let mut min_luma = 255u8;
+        let mut max_luma = 0u8;
+        for px in rgba.as_chunks::<4>().0 {
+            let luma = ((px[0] as u32 + px[1] as u32 + px[2] as u32) / 3) as u8;
+            if luma > 5 {
+                non_black += 1;
+            }
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+            assert_eq!(px[3], 255);
+        }
+        assert!(non_black > (128 * 128) / 2, "expected >50% non-black, got {non_black}");
+        assert!(max_luma.saturating_sub(min_luma) > 25, "expected varied luma {min_luma}..{max_luma}");
+
+        let tmp_png = std::env::temp_dir().join(format!("pathgame_raster_test_{}.png", std::process::id()));
+        renderer.readback_png(&tmp_png).expect("readback_png raster");
+        assert!(std::fs::metadata(&tmp_png).unwrap().len() > 100);
+        let _ = std::fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn gpu_optix_ai_denoiser_runs_or_falls_back_cleanly() {
+        let mut renderer = PathTracerRenderer::new_headless(128, 128).expect("headless init");
+        let scene = build_test_cornell_scene();
+        renderer.sync_scene(&scene, &[], true);
+
+        let camera = CameraState {
+            position: Vec3::new(0.0, 2.0, 5.5),
+            target: Vec3::new(0.0, 0.8, 0.0),
+            up: Vec3::Y,
+            fov_y_rad: 45.0_f32.to_radians(),
+            aspect: 1.0,
+            near: 0.05,
+            far: 200.0,
+        };
+        let cfg = RenderConfig {
+            integrator: IntegratorMode::PurePathTracing,
+            enable_denoiser: true,
+            denoiser_mode: DenoiserMode::OptixAi,
+            max_bounces: 4,
+            spp_per_frame: 1,
+            ..Default::default()
+        };
+
+        for _ in 0..3 {
+            let mut enc = renderer
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            renderer.render_frame(&mut enc, &camera, &camera, &cfg);
+            renderer.queue().submit(Some(enc.finish()));
+        }
+
+        if PathTracerRenderer::is_optix_available() {
+            assert!(
+                renderer.is_optix_active(),
+                "Expected OptiX AI Denoiser to be active when runtime is available"
+            );
+        }
+
+        let (w, h, rgba) = renderer.readback_rgba8().expect("readback optix");
+        assert_eq!((w, h), (128, 128));
+        let mut non_black = 0usize;
+        let mut min_luma = 255u8;
+        let mut max_luma = 0u8;
+        for px in rgba.as_chunks::<4>().0 {
+            let luma = ((px[0] as u32 + px[1] as u32 + px[2] as u32) / 3) as u8;
+            if luma > 5 {
+                non_black += 1;
+            }
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+            assert_eq!(px[3], 255);
+        }
+        assert!(non_black > (128 * 128) / 2, "expected >50% non-black, got {non_black}");
+        assert!(
+            max_luma.saturating_sub(min_luma) > 25,
+            "expected varied luma {min_luma}..{max_luma}"
+        );
+    }
+}

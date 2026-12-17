@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine_core",
+    "crates/scene",
+    "crates/gltf_loader",
+    "crates/physics",
+    "crates/animation",
+    "crates/characters",
+    "crates/scripting",
+    "crates/audio",
+    "crates/renderer",
+    "crates/editor_app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Graphics & Windowing
+wgpu = "30.0"
+winit = "0.30"
+egui = "0.38.1"
+egui-wgpu = "0.38.1"
+egui-winit = "0.38.1"
+
+# Math, Serialization, Low-level
+glam = { version = "0.34", features = ["serde"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Assets, Physics, Scripting, Platform
+gltf = "1.4"
+flate2 = "1.1"
+rapier3d = "0.36"
+rhai = "1.27"
+image = "0.25"
+libloading = "0.9"
+rfd = "0.18"
+pollster = "1.0"
+log = "0.4"
+env_logger = "0.11"
+
+# Internal Workspace Crates
+engine_core = { path = "crates/engine_core" }
+scene = { path = "crates/scene" }
+gltf_loader = { path = "crates/gltf_loader" }
+physics = { path = "crates/physics" }
+animation = { path = "crates/animation" }
+characters = { path = "crates/characters" }
+scripting = { path = "crates/scripting" }
+audio = { path = "crates/audio" }
+renderer = { path = "crates/renderer" }
