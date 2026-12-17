@@ -77,6 +77,13 @@ pub fn to_json_string(scene: &SceneGraph) -> Result<String, String> {
         .map_err(|e| format!("Failed to serialize scene to JSON: {e}"))
 }
 
+/// Serializes `scene` into a compact single-line JSON string.
+pub fn to_compact_json_string(scene: &SceneGraph) -> Result<String, String> {
+    let snapshot = SceneSnapshot::from_graph(scene);
+    serde_json::to_string(&snapshot)
+        .map_err(|e| format!("Failed to serialize scene to compact JSON: {e}"))
+}
+
 /// Deserializes a [`SceneGraph`] from a JSON string.
 pub fn from_json_string(json: &str) -> Result<SceneGraph, String> {
     let snapshot: SceneSnapshot =
@@ -84,9 +91,7 @@ pub fn from_json_string(json: &str) -> Result<SceneGraph, String> {
     snapshot.into_graph()
 }
 
-/// Saves `scene` to `path` as JSON.
-pub fn save_scene_json(scene: &SceneGraph, path: &Path) -> Result<(), String> {
-    let json = to_json_string(scene)?;
+fn write_scene_file(path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -99,6 +104,18 @@ pub fn save_scene_json(scene: &SceneGraph, path: &Path) -> Result<(), String> {
     }
     fs::write(path, json)
         .map_err(|e| format!("Failed to write scene file '{}': {e}", path.display()))
+}
+
+/// Saves `scene` to `path` as pretty-printed JSON.
+pub fn save_scene_json(scene: &SceneGraph, path: &Path) -> Result<(), String> {
+    let json = to_json_string(scene)?;
+    write_scene_file(path, &json)
+}
+
+/// Saves `scene` to `path` as compact JSON (much smaller on disk).
+pub fn save_scene_json_compact(scene: &SceneGraph, path: &Path) -> Result<(), String> {
+    let json = to_compact_json_string(scene)?;
+    write_scene_file(path, &json)
 }
 
 /// Loads a [`SceneGraph`] from a JSON file at `path`.

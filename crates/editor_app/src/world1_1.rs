@@ -559,7 +559,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
                         QuestionReward::FireFlower => "fire",
                         QuestionReward::SuperBell => "cat",
                     };
-                    let tmpl = include_str!("../../../assets/scripts/question_block.rhai");
+                    let tmpl = include_str!("../../../examples/ColinaDoSino/assets/scripts/question_block.rhai");
                     let src = tmpl.replacen(
                         "let REWARD = \"coin\";",
                         &format!("let REWARD = \"{reward_key}\";"),
@@ -574,7 +574,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
                 BlockKind::Brick => {
                     n.script = Some(ScriptComp {
                         name: "brick_block".to_string(),
-                        source: include_str!("../../../assets/scripts/brick_block.rhai").to_string(),
+                        source: include_str!("../../../examples/ColinaDoSino/assets/scripts/brick_block.rhai").to_string(),
                         enabled: true,
                     });
                 }
@@ -622,7 +622,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
                 friction: 0.8,
                 restitution: 0.0,
             });
-            let tmpl = include_str!("../../../assets/scripts/moving_platform.rhai");
+            let tmpl = include_str!("../../../examples/ColinaDoSino/assets/scripts/moving_platform.rhai");
             let src = tmpl
                 .replacen("let AXIS_X = 1.0;", &format!("let AXIS_X = {:.3};", axis.x), 1)
                 .replacen("let AXIS_Z = 0.0;", &format!("let AXIS_Z = {:.3};", axis.z), 1)
@@ -678,7 +678,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
             });
             n.script = Some(ScriptComp {
                 name: "spring_pad".to_string(),
-                source: include_str!("../../../assets/scripts/spring_pad.rhai").to_string(),
+                source: include_str!("../../../examples/ColinaDoSino/assets/scripts/spring_pad.rhai").to_string(),
                 enabled: true,
             });
         }
@@ -724,7 +724,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
             });
             n.script = Some(ScriptComp {
                 name: "coin_pickup".to_string(),
-                source: include_str!("../../../assets/scripts/coin_pickup.rhai").to_string(),
+                source: include_str!("../../../examples/ColinaDoSino/assets/scripts/coin_pickup.rhai").to_string(),
                 enabled: true,
             });
         }
@@ -761,7 +761,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
             });
             n.script = Some(ScriptComp {
                 name: "green_star".to_string(),
-                source: include_str!("../../../assets/scripts/green_star.rhai").to_string(),
+                source: include_str!("../../../examples/ColinaDoSino/assets/scripts/green_star.rhai").to_string(),
                 enabled: true,
             });
         }
@@ -869,7 +869,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
         });
         n.script = Some(ScriptComp {
             name: "goal_flagpole".to_string(),
-            source: include_str!("../../../assets/scripts/goal_flagpole.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/goal_flagpole.rhai").to_string(),
             enabled: true,
         });
     }
@@ -1033,7 +1033,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
     if let Some(n) = scene.get_mut(marco_id) {
         n.script = Some(ScriptComp {
             name: "marco_platformer".to_string(),
-            source: include_str!("../../../assets/scripts/marco_platformer.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/marco_platformer.rhai").to_string(),
             enabled: true,
         });
     }
@@ -1049,7 +1049,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
     if let Some(n) = scene.get_mut(aegis_id) {
         n.script = Some(ScriptComp {
             name: "player_third_person".to_string(),
-            source: include_str!("../../../assets/scripts/player_third_person.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/player_third_person.rhai").to_string(),
             enabled: true,
         });
     }
@@ -1065,7 +1065,7 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
     if let Some(n) = scene.get_mut(lyra_id) {
         n.script = Some(ScriptComp {
             name: "player_third_person".to_string(),
-            source: include_str!("../../../assets/scripts/player_third_person.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/player_third_person.rhai").to_string(),
             enabled: true,
         });
     }
@@ -1264,7 +1264,7 @@ fn spawn_goombo(
     let root = scene.create_node(name, Some(parent));
     if let Some(n) = scene.get_mut(root) {
         n.local_transform = Transform::from_position(pos);
-        let tmpl = include_str!("../../../assets/scripts/enemy_patrol.rhai");
+        let tmpl = include_str!("../../../examples/ColinaDoSino/assets/scripts/enemy_patrol.rhai");
         let src = tmpl
             .replacen("let AXIS_X = 1.0;", &format!("let AXIS_X = {:.3};", patrol_axis.x), 1)
             .replacen("let AXIS_Z = 0.0;", &format!("let AXIS_Z = {:.3};", patrol_axis.z), 1)
@@ -1373,7 +1373,7 @@ fn spawn_koopino(
     let root = scene.create_node(name, Some(parent));
     if let Some(n) = scene.get_mut(root) {
         n.local_transform = Transform::from_position(pos);
-        let tmpl = include_str!("../../../assets/scripts/enemy_patrol.rhai");
+        let tmpl = include_str!("../../../examples/ColinaDoSino/assets/scripts/enemy_patrol.rhai");
         let src = tmpl
             .replacen("let IS_KOOPINO = false;", "let IS_KOOPINO = true;", 1)
             .replacen("let AXIS_X = 1.0;", &format!("let AXIS_X = {:.3};", patrol_axis.x), 1)
@@ -1468,7 +1468,7 @@ fn spawn_piranha_pipe(
         n.local_transform = Transform::from_position(pos);
         n.script = Some(ScriptComp {
             name: "enemy_piranha".to_string(),
-            source: include_str!("../../../assets/scripts/enemy_piranha.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/enemy_piranha.rhai").to_string(),
             enabled: true,
         });
     }

@@ -194,6 +194,8 @@ fi
 echo
 echo "=== Instalação concluída com sucesso! ==="
 echo "Lançador instalado em: $LAUNCHER_PATH"
+echo "O editor abre sempre em branco; o projeto de exemplo fica em:"
+echo "  $PROJECT_DIR/examples/ColinaDoSino"
 echo
 echo "Como executar:"
 echo "  pathgame-studio"

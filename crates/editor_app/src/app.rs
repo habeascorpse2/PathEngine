@@ -17,10 +17,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode as WinitKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
-use crate::asset_manager::{ensure_project_folders, import_any_asset};
+use crate::asset_manager::{
+    ensure_project_folders_in, import_any_asset, set_active_project_dir,
+};
 use crate::cli::{CliArgs, CliCharacter, CliScene};
-use crate::engine_state::EngineState;
-use crate::material_editor::ensure_starter_materials;
+use crate::engine_state::{EngineState, ProjectManifest};
+use crate::material_editor::ensure_starter_materials_in;
 use crate::showcase::build_showcase_scene;
 use crate::ui::{configure_studio_theme, draw_play_window_ui, draw_studio_ui, StudioUiState};
 use crate::world1_1::build_world_1_1_scene;
@@ -173,6 +175,52 @@ pub fn run_headless_screenshot(args: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Populates starter materials, `project.json`, and scenes inside `dir` for the example project.
+pub fn export_example_project(dir: &std::path::Path) -> Result<(), String> {
+    let assets_dir = dir.join("assets");
+    ensure_project_folders_in(&assets_dir);
+    ensure_starter_materials_in(&assets_dir.join("Materials"));
+
+    let mut console = ConsoleLog::new();
+    let w1 = build_world_1_1_scene(&mut console);
+    let patio = build_showcase_scene(&mut console);
+
+    let scenes_dir = assets_dir.join("Scenes");
+    std::fs::create_dir_all(&scenes_dir)
+        .map_err(|e| format!("Falha ao criar '{}': {e}", scenes_dir.display()))?;
+
+    let w1_path = scenes_dir.join("colina_do_sino_1_1.scene.json");
+    let patio_path = scenes_dir.join("patio_prismatico.scene.json");
+    scene::save_scene_json_compact(&w1.scene, &w1_path)?;
+    scene::save_scene_json_compact(&patio.scene, &patio_path)?;
+
+    let manifest = ProjectManifest {
+        name: "Colina do Sino — Exemplo 3D".to_string(),
+        version: "0.1.0".to_string(),
+        default_preset: Some("World1_1".to_string()),
+        default_scene: Some("assets/Scenes/colina_do_sino_1_1.scene.json".to_string()),
+        description: Some(
+            "Projeto de exemplo completo com Fase 1-1 (Marco, inimigos, blocos e power-ups), Pátio Prismático, materiais PBR Disney, relíquia GLB e scripts Rhai."
+                .to_string(),
+        ),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
+    std::fs::write(dir.join("project.json"), manifest_json)
+        .map_err(|e| format!("Falha ao salvar project.json: {e}"))?;
+
+    let w1_mb = std::fs::metadata(&w1_path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let patio_mb =
+        std::fs::metadata(&patio_path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    println!(
+        "[Export] Projeto de exemplo exportado em '{}' (colina_do_sino_1_1: {:.2} MB, patio_prismatico: {:.2} MB)",
+        dir.display(),
+        w1_mb,
+        patio_mb
+    );
+    Ok(())
+}
+
 /// Launches the windowed PathGame Studio interactive editor & runtime.
 pub fn run_studio_app() -> Result<(), String> {
     let event_loop =
@@ -224,16 +272,19 @@ struct StudioApp {
     viewport_hovered: bool,
     gizmo_active: bool,
     cursor_locked_active: bool,
+    last_window_title: String,
 }
 
 impl StudioApp {
     fn new() -> Self {
-        ensure_project_folders();
-        ensure_starter_materials();
+        set_active_project_dir(None);
         let mut ui_state = StudioUiState::default();
         ui_state.asset_manager.refresh_disk_assets();
+        ui_state.script_editor.refresh_disk_scripts();
+        let state = EngineState::new_empty(true);
+        let last_window_title = state.window_title();
         Self {
-            state: EngineState::new(true),
+            state,
             ui_state,
             gpu: None,
             play_window: None,
@@ -243,12 +294,13 @@ impl StudioApp {
             viewport_hovered: false,
             gizmo_active: false,
             cursor_locked_active: false,
+            last_window_title,
         }
     }
 
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let attrs = WindowAttributes::default()
-            .with_title("PathGame Studio — Pátio Prismático (ReSTIR-PT)")
+            .with_title(self.state.window_title())
             .with_inner_size(LogicalSize::new(1480.0, 900.0))
             .with_min_inner_size(LogicalSize::new(960.0, 600.0));
 
@@ -567,6 +619,12 @@ impl StudioApp {
 
         self.viewport_hovered = ui_out.viewport_hovered;
         self.gizmo_active = ui_out.gizmo_consumed_pointer;
+
+        let desired_title = self.state.window_title();
+        if desired_title != self.last_window_title {
+            gpu.window.set_title(&desired_title);
+            self.last_window_title = desired_title;
+        }
 
         if !playing_in_separate_win {
             if let Some(ndc) = ui_out.pick_ndc {

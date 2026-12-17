@@ -1,0 +1,7 @@
+{
+  "name": "Colina do Sino — Exemplo 3D",
+  "version": "0.1.0",
+  "default_preset": "World1_1",
+  "default_scene": "assets/Scenes/colina_do_sino_1_1.scene.json",
+  "description": "Projeto de exemplo completo com Fase 1-1 (Marco, inimigos, blocos e power-ups), Pátio Prismático, materiais PBR Disney, relíquia GLB e scripts Rhai."
+}

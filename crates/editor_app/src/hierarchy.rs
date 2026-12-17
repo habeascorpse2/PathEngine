@@ -274,13 +274,16 @@ pub fn draw_hierarchy_panel(
                 }
                 if ui
                     .small_button("◆ Prefab")
-                    .on_hover_text("Salvar objeto selecionado em assets/Prefabs")
+                    .on_hover_text("Salvar objeto selecionado na pasta Prefabs do projeto")
                     .clicked()
                 {
-                    let dir = std::path::Path::new("assets/Prefabs");
-                    match state.save_entity_as_prefab(sel, dir) {
-                        Ok(_) => action = HierarchyAction::PrefabSaved,
-                        Err(err) => state.console.error("Prefab", err),
+                    if let Some(dir) = crate::asset_manager::active_assets_dir().map(|d| d.join("Prefabs")) {
+                        match state.save_entity_as_prefab(sel, &dir) {
+                            Ok(_) => action = HierarchyAction::PrefabSaved,
+                            Err(err) => state.console.error("Prefab", err),
+                        }
+                    } else {
+                        state.console.warn("Prefab", "Abra ou crie um projeto antes de salvar prefabs.");
                     }
                 }
             });
@@ -413,10 +416,13 @@ pub fn draw_hierarchy_panel(
         }
     }
     if let Some(id) = deferred.save_prefab {
-        let dir = std::path::Path::new("assets/Prefabs");
-        match state.save_entity_as_prefab(id, dir) {
-            Ok(_) => action = HierarchyAction::PrefabSaved,
-            Err(err) => state.console.error("Prefab", err),
+        if let Some(dir) = crate::asset_manager::active_assets_dir().map(|d| d.join("Prefabs")) {
+            match state.save_entity_as_prefab(id, &dir) {
+                Ok(_) => action = HierarchyAction::PrefabSaved,
+                Err(err) => state.console.error("Prefab", err),
+            }
+        } else {
+            state.console.warn("Prefab", "Abra ou crie um projeto antes de salvar prefabs.");
         }
     }
     if let Some(id) = deferred.apply_prefab {

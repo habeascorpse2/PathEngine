@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn script_editor_scan_templates_syntax_check_and_attach() {
         let mut state = EngineState::new(false);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/scripts");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ColinaDoSino/assets/scripts");
         let found = crate::script_editor::scan_disk_scripts(&root);
         assert!(found.len() >= 3, "expected built-in .rhai scripts");
 
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn asset_manager_scan_presets_texture_import_and_assignment() {
         let mut state = EngineState::new(false);
-        let assets_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let assets_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ColinaDoSino/assets");
         let entries = crate::asset_manager::scan_assets_dir(&assets_root);
         assert!(entries
             .iter()
@@ -765,13 +765,13 @@ mod tests {
             "disabling Marco's script must stop all WASD movement: before={p_before_disabled:?}, after={p_after_disabled:?}"
         );
 
-        // 3. Also verify every .rhai file in assets/scripts/ compiles without syntax error.
+        // 3. Also verify every .rhai file in examples/ColinaDoSino/assets/scripts/ compiles without syntax error.
         let scripts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join("assets/scripts");
+            .join("examples/ColinaDoSino/assets/scripts");
         let rt = scripting::ScriptRuntime::new();
         for entry in std::fs::read_dir(&scripts_dir).unwrap().flatten() {
             let p = entry.path();
@@ -1071,5 +1071,71 @@ mod tests {
             disp > 0.1,
             "animated FBX must play and deform automatically in Editor (disp={disp})"
         );
+    }
+
+    #[test]
+    fn editor_starts_blank_and_can_open_example_project() {
+        crate::asset_manager::set_active_project_dir(None);
+        let mut state = EngineState::new_empty(false);
+        assert!(state.scene.nodes().is_empty());
+        assert!(state.project_dir.is_none());
+        assert_eq!(state.scene_preset, crate::engine_state::ScenePreset::Empty);
+        assert_eq!(state.window_title(), "PathGame Studio — Sem Projeto");
+
+        let mut ui_state = crate::ui::StudioUiState::default();
+        assert!(ui_state.asset_manager.disk_assets.is_empty());
+
+        let ctx = egui::Context::default();
+        configure_studio_theme(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let _ = crate::ui::draw_studio_ui(
+                ui,
+                &mut state,
+                &mut ui_state,
+                egui::TextureId::Managed(0),
+                [640, 360],
+                renderer::RendererStats::default(),
+                "Test GPU",
+            );
+        });
+        out.textures_delta.clear();
+
+        let example_dir = crate::asset_manager::default_example_project_dir()
+            .expect("examples/ColinaDoSino must exist in repository");
+        let msg = state
+            .open_project_dir(&example_dir)
+            .expect("open example project should succeed");
+        assert!(msg.contains("Colina"));
+        assert!(state.project_dir.is_some());
+        assert!(state.scene.nodes().len() > 10);
+
+        ui_state.asset_manager.refresh_disk_assets();
+        assert!(
+            ui_state
+                .asset_manager
+                .disk_assets
+                .iter()
+                .any(|a| a.kind == crate::asset_manager::DiskAssetKind::Script),
+            "example project must expose .rhai scripts in AssetManager"
+        );
+        assert!(
+            ui_state
+                .asset_manager
+                .disk_assets
+                .iter()
+                .any(|a| a.kind == crate::asset_manager::DiskAssetKind::Model),
+            "example project must expose .glb models in AssetManager"
+        );
+
+        state.close_project();
+        assert!(state.scene.nodes().is_empty());
+        assert!(state.project_dir.is_none());
     }
 }

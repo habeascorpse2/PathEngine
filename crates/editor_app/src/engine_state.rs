@@ -20,6 +20,7 @@ use scene::{
     load_prefab_json, load_scene_json, save_prefab_json, save_scene_json, AudioComp, BodyKind,
     ColliderShape, MeshRendererComp, PhysicsComp, SceneGraph,
 };
+use serde::{Deserialize, Serialize};
 use scripting::{ConsoleLog, ScriptCommand, ScriptFrameContext, ScriptRuntime};
 
 use crate::fur::FurRuntimeState;
@@ -27,10 +28,25 @@ use crate::platformer::PlatformerState;
 use crate::showcase::{build_showcase_scene, character_capsule_bottom_offset};
 use crate::world1_1::build_world_1_1_scene;
 
+/// On-disk metadata manifest (`project.json`) for a PathGame Studio project folder.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectManifest {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub default_preset: Option<String>,
+    #[serde(default)]
+    pub default_scene: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// Built-in playable scene presets selectable from the Studio Top Bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScenePreset {
     #[default]
+    Empty,
     World1_1,
     PrismaticCourtyard,
 }
@@ -38,6 +54,7 @@ pub enum ScenePreset {
 impl ScenePreset {
     pub fn display_name(&self) -> &'static str {
         match self {
+            Self::Empty => "Cena em Branco",
             Self::World1_1 => "Fase 1-1 (3D World)",
             Self::PrismaticCourtyard => "Pátio Prismático",
         }
@@ -101,6 +118,8 @@ pub struct EngineState {
     pub prev_camera_state: CameraState,
     pub cursor_grab_requested: bool,
     pub pending_screenshot_path: Option<PathBuf>,
+    pub project_dir: Option<PathBuf>,
+    pub project_name: Option<String>,
 
     saved_editor_snapshot: Option<String>,
     saved_platformer_backup: Option<PlatformerState>,
@@ -164,13 +183,15 @@ impl EngineState {
             last_frame_ms: 16.6,
             script_edit_buf: String::new(),
             search_filter: String::new(),
-            import_path_buf: "assets/models/arcane_relic.glb".to_string(),
+            import_path_buf: String::new(),
             dirty_meshes: Vec::new(),
             scene_needs_full_rebuild: true,
             viewport_aspect: 16.0 / 9.0,
             prev_camera_state: initial_cam,
             cursor_grab_requested: false,
             pending_screenshot_path: None,
+            project_dir: None,
+            project_name: None,
             saved_editor_snapshot: None,
             saved_platformer_backup: Some(platformer),
             editor_viewport_mode_backup: ViewportRenderMode::Raster,
@@ -184,6 +205,188 @@ impl EngineState {
         state.select_entity(Some(info.marco_id));
         state.snap_third_person_camera();
         state
+    }
+
+    /// Initializes the Studio editor completely blank (no project open, empty scene).
+    pub fn new_empty(enable_audio_output: bool) -> Self {
+        let mut console = ConsoleLog::new();
+        console.info(
+            "Studio",
+            "Editor iniciado em branco. Use Arquivo -> Abrir Projeto, Novo Projeto ou Abrir Projeto de Exemplo.",
+        );
+
+        let audio = AudioEngine::new(enable_audio_output);
+        audio.set_master_volume(0.65);
+
+        let mut editor_camera = EditorCamera::new();
+        editor_camera.position = Vec3::new(0.0, 2.5, 7.0);
+        editor_camera.yaw = 0.0;
+        editor_camera.pitch = (-15.0_f32).to_radians();
+        editor_camera.orbit_distance = 6.5;
+
+        let mut third_person_camera = ThirdPersonCamera::new();
+        third_person_camera.aspect = 16.0 / 9.0;
+
+        let initial_cam = editor_camera.to_camera_state(16.0 / 9.0);
+        let editor_render_config = RenderConfig {
+            viewport_mode: ViewportRenderMode::Raster,
+            ..RenderConfig::default()
+        };
+
+        Self {
+            scene: SceneGraph::new(),
+            physics: PhysicsWorld::new(),
+            scripts: ScriptRuntime::new(),
+            audio,
+            console,
+            render_config: editor_render_config,
+            input: InputState::new(),
+            editor_camera,
+            third_person_camera,
+            anim_controllers: HashMap::new(),
+            play_mode: false,
+            paused: false,
+            scene_preset: ScenePreset::Empty,
+            platformer: None,
+            script_hud_line1: None,
+            script_hud_line2: None,
+            script_banner: None,
+            selected_entity: None,
+            active_character: EntityId(0),
+            time_sec: 0.0,
+            editor_time_sec: 0.0,
+            last_frame_ms: 16.6,
+            script_edit_buf: String::new(),
+            search_filter: String::new(),
+            import_path_buf: String::new(),
+            dirty_meshes: Vec::new(),
+            scene_needs_full_rebuild: true,
+            viewport_aspect: 16.0 / 9.0,
+            prev_camera_state: initial_cam,
+            cursor_grab_requested: false,
+            pending_screenshot_path: None,
+            project_dir: None,
+            project_name: None,
+            saved_editor_snapshot: None,
+            saved_platformer_backup: None,
+            editor_viewport_mode_backup: ViewportRenderMode::Raster,
+            last_collision_sfx_time: HashMap::new(),
+            was_character_grounded: true,
+            script_projectiles: Vec::new(),
+            spawn_counter: 0,
+            fur_runtime: FurRuntimeState::default(),
+        }
+    }
+
+    /// Returns the window title reflecting the active project name.
+    pub fn window_title(&self) -> String {
+        match &self.project_name {
+            Some(name) if !name.trim().is_empty() => format!("PathGame Studio — {name}"),
+            _ => "PathGame Studio — Sem Projeto".to_string(),
+        }
+    }
+
+    /// Opens a project folder (`dir`), activates its `assets/` directory, and loads its default scene/preset if defined.
+    pub fn open_project_dir(&mut self, dir: &Path) -> Result<String, String> {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let assets_dir = canon.join("assets");
+        crate::asset_manager::ensure_project_folders_in(&assets_dir);
+        crate::material_editor::ensure_starter_materials_in(&assets_dir.join("Materials"));
+        crate::asset_manager::set_active_project_dir(Some(canon.clone()));
+
+        let fallback_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Projeto")
+            .to_string();
+
+        let manifest_path = canon.join("project.json");
+        let manifest: Option<ProjectManifest> = if manifest_path.is_file() {
+            let raw = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("Falha ao ler '{}': {e}", manifest_path.display()))?;
+            let parsed: ProjectManifest = serde_json::from_str(&raw)
+                .map_err(|e| format!("project.json inválido '{}': {e}", manifest_path.display()))?;
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let proj_name = manifest
+            .as_ref()
+            .map(|m| m.name.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(fallback_name);
+
+        self.project_dir = Some(canon.clone());
+        self.project_name = Some(proj_name.clone());
+
+        let preset = manifest
+            .as_ref()
+            .and_then(|m| m.default_preset.as_deref())
+            .map(|s| s.to_ascii_lowercase());
+
+        match preset.as_deref() {
+            Some("world1_1") | Some("world1-1") => {
+                self.load_preset(ScenePreset::World1_1);
+            }
+            Some("prismaticcourtyard") | Some("courtyard") => {
+                self.load_preset(ScenePreset::PrismaticCourtyard);
+            }
+            _ => {
+                let default_scene = manifest
+                    .as_ref()
+                    .and_then(|m| m.default_scene.as_ref())
+                    .map(|rel| canon.join(rel))
+                    .filter(|p| p.is_file());
+                if let Some(scene_path) = default_scene {
+                    self.load_scene_file(&scene_path)?;
+                } else {
+                    self.load_preset(ScenePreset::Empty);
+                }
+            }
+        }
+
+        let msg = format!("Projeto '{proj_name}' aberto em '{}'.", canon.display());
+        self.console.info("Projeto", msg.clone());
+        Ok(msg)
+    }
+
+    /// Creates a new empty PathGame Studio project inside `dir` and opens it.
+    pub fn create_new_project(&mut self, dir: &Path) -> Result<String, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Falha ao criar pasta '{}': {e}", dir.display()))?;
+        let assets_dir = dir.join("assets");
+        crate::asset_manager::ensure_project_folders_in(&assets_dir);
+        crate::material_editor::ensure_starter_materials_in(&assets_dir.join("Materials"));
+
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("NovoProjeto")
+            .to_string();
+        let manifest = ProjectManifest {
+            name: name.clone(),
+            version: "0.1.0".to_string(),
+            default_preset: None,
+            default_scene: None,
+            description: Some("Projeto criado no PathGame Studio".to_string()),
+        };
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
+        std::fs::write(dir.join("project.json"), json)
+            .map_err(|e| format!("Falha ao salvar project.json: {e}"))?;
+
+        self.open_project_dir(dir)
+    }
+
+    /// Closes the current project and returns the editor to a blank empty state.
+    pub fn close_project(&mut self) {
+        crate::asset_manager::set_active_project_dir(None);
+        self.project_dir = None;
+        self.project_name = None;
+        self.load_preset(ScenePreset::Empty);
+        self.console
+            .info("Projeto", "Projeto fechado; editor em branco.");
     }
 
     /// Selects an entity in the Object Tree and loads its script source into `script_edit_buf`.
@@ -272,6 +475,9 @@ impl EngineState {
     }
 
     fn snap_third_person_camera(&mut self) {
+        if self.scene.get(self.active_character).is_none() {
+            return;
+        }
         let prev_yaw = self.third_person_camera.yaw;
         let prev_pitch = self.third_person_camera.pitch;
         let prev_dist = self.third_person_camera.distance;
@@ -652,7 +858,7 @@ impl EngineState {
                 if req.kind.starts_with("powerup_") {
                     n.script = Some(scene::ScriptComp {
                         name: "powerup_pickup".to_string(),
-                        source: include_str!("../../../assets/scripts/powerup_pickup.rhai")
+                        source: include_str!("../../../examples/ColinaDoSino/assets/scripts/powerup_pickup.rhai")
                             .to_string(),
                         enabled: true,
                     });
@@ -865,7 +1071,7 @@ impl EngineState {
 
     /// Returns the active [`CameraState`] for rendering based on `play_mode`.
     pub fn current_camera_state(&self) -> CameraState {
-        if self.play_mode {
+        if self.play_mode && self.scene.get(self.active_character).is_some() {
             CameraState {
                 position: self.third_person_camera.current_pos,
                 target: self.third_person_camera.current_target,
@@ -1295,6 +1501,15 @@ impl EngineState {
         self.audio.stop_all();
 
         match preset {
+            ScenePreset::Empty => {
+                self.scene = SceneGraph::new();
+                self.platformer = None;
+                self.active_character = EntityId(0);
+                self.select_entity(None);
+                self.editor_camera.position = Vec3::new(0.0, 2.5, 7.0);
+                self.editor_camera.yaw = 0.0;
+                self.editor_camera.pitch = (-15.0_f32).to_radians();
+            }
             ScenePreset::World1_1 => {
                 let info = build_world_1_1_scene(&mut self.console);
                 let plat = PlatformerState::from_world_info(&info);

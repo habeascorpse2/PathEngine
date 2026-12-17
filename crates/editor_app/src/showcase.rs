@@ -25,10 +25,13 @@ pub struct ShowcaseInfo {
     pub relic_glb_path: PathBuf,
 }
 
-/// Resolves the PathGame workspace root directory (`assets/` parent).
+/// Resolves the Colina do Sino example project directory (`assets/` parent).
 pub fn workspace_root() -> PathBuf {
+    if let Some(dir) = crate::asset_manager::default_example_project_dir() {
+        return dir;
+    }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.join("../..");
+    let root = manifest_dir.join("../../examples/ColinaDoSino");
     if root.join("assets").is_dir() {
         root.canonicalize().unwrap_or(root)
     } else {
@@ -487,7 +490,7 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
     });
     let orb_script_src = load_script_asset(
         "interactive_orb.rhai",
-        include_str!("../../../assets/scripts/interactive_orb.rhai"),
+        include_str!("../../../examples/ColinaDoSino/assets/scripts/interactive_orb.rhai"),
         console,
     );
     let orb_id = scene.create_node("Orbe_Interativo", Some(root_folder));
@@ -547,7 +550,7 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
 
     let floating_script_src = load_script_asset(
         "floating_relic.rhai",
-        include_str!("../../../assets/scripts/floating_relic.rhai"),
+        include_str!("../../../examples/ColinaDoSino/assets/scripts/floating_relic.rhai"),
         console,
     );
 
@@ -614,7 +617,7 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
     let lights_group = scene.create_node("Iluminacao_e_Lanternas", Some(root_folder));
     let beacon_src = load_script_asset(
         "beacon_pulse.rhai",
-        include_str!("../../../assets/scripts/beacon_pulse.rhai"),
+        include_str!("../../../examples/ColinaDoSino/assets/scripts/beacon_pulse.rhai"),
         console,
     );
     let post_mesh = scene.add_mesh(create_cylinder(0.09, 1.65, 16));
@@ -815,7 +818,7 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
     if let Some(n) = scene.get_mut(aegis_id) {
         n.script = Some(ScriptComp {
             name: "player_third_person".to_string(),
-            source: include_str!("../../../assets/scripts/player_third_person.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/player_third_person.rhai").to_string(),
             enabled: true,
         });
     }
@@ -829,7 +832,7 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
     if let Some(n) = scene.get_mut(lyra_id) {
         n.script = Some(ScriptComp {
             name: "player_third_person".to_string(),
-            source: include_str!("../../../assets/scripts/player_third_person.rhai").to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/player_third_person.rhai").to_string(),
             enabled: true,
         });
     }

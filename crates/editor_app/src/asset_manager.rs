@@ -2,6 +2,7 @@
 //! (Folders on left, Icon Grid / List File Browser on right, Drag Hierarchy Entity -> Assets to create Prefabs).
 
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea,
@@ -17,15 +18,51 @@ use crate::engine_state::EngineState;
 use crate::material_editor::load_material_json;
 use crate::script_editor::{attach_script_to_entity, ScriptEditorState};
 
-const ASSETS_DIR: &str = "assets";
+static ACTIVE_PROJECT_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// Returns the canonical absolute path to the project's `assets/` folder.
-pub fn project_assets_abs_dir() -> PathBuf {
-    std::fs::canonicalize(ASSETS_DIR).unwrap_or_else(|_| {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(ASSETS_DIR)
-    })
+/// Sets (or clears) the currently open project root directory (`None` = blank editor).
+pub fn set_active_project_dir(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = ACTIVE_PROJECT_DIR.write() {
+        *guard = dir.map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    }
+}
+
+/// Returns the currently open project root directory, or `None` when no project is open.
+pub fn active_project_dir() -> Option<PathBuf> {
+    ACTIVE_PROJECT_DIR.read().ok().and_then(|g| g.clone())
+}
+
+/// Returns the active project's `assets/` directory, or `None` when no project is open.
+pub fn active_assets_dir() -> Option<PathBuf> {
+    active_project_dir().map(|d| d.join("assets"))
+}
+
+/// Locates the bundled `examples/ColinaDoSino` sample project directory on disk, if present.
+pub fn default_example_project_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("examples/ColinaDoSino"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("examples/ColinaDoSino"));
+            candidates.push(exe_dir.join("../../examples/ColinaDoSino"));
+            candidates.push(exe_dir.join("../../../examples/ColinaDoSino"));
+        }
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/ColinaDoSino"));
+
+    for cand in candidates {
+        if cand.join("assets").is_dir() {
+            return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    None
+}
+
+/// Returns the canonical absolute path to the active project's `assets/` folder.
+pub fn project_assets_abs_dir() -> Option<PathBuf> {
+    active_assets_dir().map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir))
 }
 
 /// Opens `dir` in the desktop OS file explorer (e.g. `xdg-open` on Linux).
@@ -38,19 +75,26 @@ pub fn open_folder_in_file_manager(dir: &Path) {
     let _ = std::process::Command::new("open").arg(dir).spawn();
 }
 
-/// Ensures standard Unity-style project subfolders exist inside `assets/` without duplicates.
-pub fn ensure_project_folders() {
+/// Ensures standard Unity-style project subfolders exist inside `assets_root`.
+pub fn ensure_project_folders_in(assets_root: &Path) {
+    let _ = std::fs::create_dir_all(assets_root);
     for sub in [
-        "assets",
-        "assets/Prefabs",
-        "assets/models",
-        "assets/Materials",
-        "assets/Textures",
-        "assets/scripts",
-        "assets/Audio",
-        "assets/Scenes",
+        "Prefabs",
+        "models",
+        "Materials",
+        "Textures",
+        "scripts",
+        "Audio",
+        "Scenes",
     ] {
-        let _ = std::fs::create_dir_all(sub);
+        let _ = std::fs::create_dir_all(assets_root.join(sub));
+    }
+}
+
+/// Ensures project subfolders exist for the currently open project (no-op when blank).
+pub fn ensure_project_folders() {
+    if let Some(assets_root) = active_assets_dir() {
+        ensure_project_folders_in(&assets_root);
     }
 }
 
@@ -182,6 +226,9 @@ pub enum AssetAction {
     OpenMaterialFile(PathBuf),
     OpenAudioFile(String),
     OpenAnimationEntity(EntityId),
+    OpenProjectDialog,
+    NewProjectDialog,
+    OpenExampleProject,
 }
 
 /// Persistent UI state for the Unity-Style Project File Browser.
@@ -200,12 +247,18 @@ pub struct AssetManagerState {
 
 impl Default for AssetManagerState {
     fn default() -> Self {
-        ensure_project_folders();
+        let assets_root = active_assets_dir();
+        if let Some(ref root) = assets_root {
+            ensure_project_folders_in(root);
+        }
         Self {
             category: AssetCategory::All,
             search: String::new(),
-            disk_assets: scan_assets_dir(Path::new(ASSETS_DIR)),
-            current_dir: PathBuf::from(ASSETS_DIR),
+            disk_assets: assets_root
+                .as_ref()
+                .map(|r| scan_assets_dir(r))
+                .unwrap_or_default(),
+            current_dir: assets_root.unwrap_or_default(),
             selected_path: None,
             tile_size: 76.0,
             new_folder_name: String::new(),
@@ -217,10 +270,16 @@ impl Default for AssetManagerState {
 
 impl AssetManagerState {
     pub fn refresh_disk_assets(&mut self) {
-        ensure_project_folders();
-        self.disk_assets = scan_assets_dir(Path::new(ASSETS_DIR));
-        if !self.current_dir.exists() {
-            self.current_dir = PathBuf::from(ASSETS_DIR);
+        if let Some(root) = active_assets_dir() {
+            ensure_project_folders_in(&root);
+            self.disk_assets = scan_assets_dir(&root);
+            if !self.current_dir.starts_with(&root) || !self.current_dir.exists() {
+                self.current_dir = root;
+            }
+        } else {
+            self.disk_assets.clear();
+            self.current_dir = PathBuf::new();
+            self.selected_path = None;
         }
     }
 }
@@ -545,6 +604,48 @@ pub fn draw_asset_manager(
     script_state: &mut ScriptEditorState,
     _anim_state: &mut AnimationEditorState,
 ) -> Option<AssetAction> {
+    let Some(assets_root) = active_assets_dir() else {
+        let mut action = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("Nenhum projeto aberto.")
+                    .strong()
+                    .size(14.0)
+                    .color(Color32::from_rgb(160, 210, 245)),
+            );
+            ui.label(
+                RichText::new("O editor inicia em branco. Abra um projeto existente, crie um novo ou carregue o projeto de exemplo em examples/ColinaDoSino.")
+                    .size(12.0)
+                    .color(Color32::LIGHT_GRAY),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Abrir Projeto...").clicked() {
+                    action = Some(AssetAction::OpenProjectDialog);
+                }
+                if ui.button("Novo Projeto...").clicked() {
+                    action = Some(AssetAction::NewProjectDialog);
+                }
+                if default_example_project_dir().is_some()
+                    && ui
+                        .button(
+                            RichText::new("Abrir Projeto de Exemplo (Colina do Sino)")
+                                .color(Color32::from_rgb(120, 235, 165)),
+                        )
+                        .clicked()
+                {
+                    action = Some(AssetAction::OpenExampleProject);
+                }
+            });
+        });
+        return action;
+    };
+
+    if !asset_state.current_dir.starts_with(&assets_root) || !asset_state.current_dir.exists() {
+        asset_state.current_dir = assets_root.clone();
+    }
+
     let mut action: Option<AssetAction> = None;
     let total_w = ui.available_width();
     let total_h = ui.available_height().max(110.0);
@@ -595,7 +696,7 @@ pub fn draw_asset_manager(
                     .show(ui, |ui| {
                         draw_folder_tree(
                             ui,
-                            Path::new(ASSETS_DIR),
+                            &assets_root,
                             &mut asset_state.current_dir,
                             0,
                         );
@@ -613,7 +714,7 @@ pub fn draw_asset_manager(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 // Clear Project Folder Location Banner
-                let abs_assets = project_assets_abs_dir();
+                let abs_assets = project_assets_abs_dir().unwrap_or_else(|| assets_root.clone());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Pasta do Projeto: {}", abs_assets.display()))
@@ -634,17 +735,20 @@ pub fn draw_asset_manager(
 
                 // Toolbar: Breadcrumb + Search + Prefab button + Import + Size slider
                 ui.horizontal_wrapped(|ui| {
-                    let comps: Vec<String> = asset_state
+                    let rel_comps: Vec<String> = asset_state
                         .current_dir
+                        .strip_prefix(&assets_root)
+                        .unwrap_or(Path::new(""))
                         .components()
                         .map(|c| c.as_os_str().to_string_lossy().to_string())
                         .collect();
-                    let mut accum = PathBuf::new();
-                    for (idx, label) in comps.iter().enumerate() {
-                        accum.push(label);
-                        if idx > 0 {
-                            ui.label(">");
-                        }
+                    if ui.small_button(RichText::new("assets").strong()).clicked() {
+                        asset_state.current_dir = assets_root.clone();
+                    }
+                    let mut accum = assets_root.clone();
+                    for label in rel_comps {
+                        accum.push(&label);
+                        ui.label(">");
                         if ui.small_button(RichText::new(label).strong()).clicked() {
                             asset_state.current_dir = accum.clone();
                         }
@@ -668,8 +772,8 @@ pub fn draw_asset_manager(
                             )
                             .clicked()
                         {
-                            let target_dir = if asset_state.current_dir == Path::new(ASSETS_DIR) {
-                                PathBuf::from("assets/Prefabs")
+                            let target_dir = if asset_state.current_dir == assets_root {
+                                assets_root.join("Prefabs")
                             } else {
                                 asset_state.current_dir.clone()
                             };
@@ -1007,8 +1111,8 @@ pub fn draw_asset_manager(
 
                 if let Some(payload) = dropped_payload {
                     if let StudioDragPayload::SceneEntity { id, .. } = &*payload {
-                        let target_dir = if asset_state.current_dir == Path::new(ASSETS_DIR) {
-                            PathBuf::from("assets/Prefabs")
+                        let target_dir = if asset_state.current_dir == assets_root {
+                            assets_root.join("Prefabs")
                         } else {
                             asset_state.current_dir.clone()
                         };

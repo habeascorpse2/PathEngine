@@ -7,9 +7,12 @@ use egui::{Color32, ComboBox, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use engine_core::EntityId;
 use scene::{SceneGraph, ScriptComp};
 
+use crate::asset_manager::active_assets_dir;
 use crate::engine_state::EngineState;
 
-const SCRIPTS_DIR: &str = "assets/scripts";
+fn active_scripts_dir() -> Option<PathBuf> {
+    active_assets_dir().map(|d| d.join("scripts"))
+}
 
 /// Active edit target in the Script Editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +37,9 @@ pub struct ScriptEditorState {
 
 impl Default for ScriptEditorState {
     fn default() -> Self {
-        let root = Path::new(SCRIPTS_DIR);
-        let disk_scripts = scan_disk_scripts(root);
+        let disk_scripts = active_scripts_dir()
+            .map(|r| scan_disk_scripts(&r))
+            .unwrap_or_default();
         let mut s = Self {
             target: None,
             code_buffer: String::new(),
@@ -55,9 +59,11 @@ impl Default for ScriptEditorState {
 }
 
 impl ScriptEditorState {
-    /// Refreshes the list of `.rhai` files in `assets/scripts`.
+    /// Refreshes the list of `.rhai` files in the active project's `assets/scripts`.
     pub fn refresh_disk_scripts(&mut self) {
-        self.disk_scripts = scan_disk_scripts(Path::new(SCRIPTS_DIR));
+        self.disk_scripts = active_scripts_dir()
+            .map(|r| scan_disk_scripts(&r))
+            .unwrap_or_default();
     }
 
     /// Loads `entity`'s [`ScriptComp`] into the editor buffer.
@@ -435,22 +441,28 @@ fn draw_script_sidebar(
                     }
                 });
             if ui.button("+ Criar Arquivo .rhai").clicked() {
-                match create_script_file(
-                    Path::new(SCRIPTS_DIR),
-                    &script_state.new_script_name,
-                    script_state.selected_template,
-                ) {
-                    Ok(path) => {
-                        script_state.refresh_disk_scripts();
-                        let _ = script_state.open_file(&path);
-                        state.console.info(
-                            "Script",
-                            format!("Criado {}", path.display()),
-                        );
+                if let Some(scripts_dir) = active_scripts_dir() {
+                    match create_script_file(
+                        &scripts_dir,
+                        &script_state.new_script_name,
+                        script_state.selected_template,
+                    ) {
+                        Ok(path) => {
+                            script_state.refresh_disk_scripts();
+                            let _ = script_state.open_file(&path);
+                            state.console.info(
+                                "Script",
+                                format!("Criado {}", path.display()),
+                            );
+                        }
+                        Err(err) => {
+                            script_state.compile_feedback = Some(Err(err));
+                        }
                     }
-                    Err(err) => {
-                        script_state.compile_feedback = Some(Err(err));
-                    }
+                } else {
+                    script_state.compile_feedback = Some(Err(
+                        "Abra ou crie um projeto antes de salvar scripts em disco.".to_string(),
+                    ));
                 }
             }
         });
@@ -566,33 +578,39 @@ fn draw_script_code_pane(
         }
 
         if ui.button("Salvar .rhai").clicked() {
-            let save_path = match &script_state.target {
-                Some(ScriptTarget::File(p)) => p.clone(),
-                _ => {
+            let save_path_opt = match &script_state.target {
+                Some(ScriptTarget::File(p)) => Some(p.clone()),
+                _ => active_scripts_dir().map(|dir| {
                     let stem = if script_state.script_name.trim().is_empty() {
                         "script"
                     } else {
                         script_state.script_name.trim()
                     };
-                    Path::new(SCRIPTS_DIR).join(format!("{stem}.rhai"))
-                }
+                    dir.join(format!("{stem}.rhai"))
+                }),
             };
-            if let Some(parent) = save_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&save_path, &script_state.code_buffer) {
-                Ok(()) => {
-                    script_state.dirty = false;
-                    script_state.refresh_disk_scripts();
-                    script_state.compile_feedback =
-                        Some(Ok(format!("Salvo em {}", save_path.display())));
-                    state
-                        .console
-                        .info("Script", format!("Arquivo salvo: {}", save_path.display()));
+            if let Some(save_path) = save_path_opt {
+                if let Some(parent) = save_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
-                Err(err) => {
-                    script_state.compile_feedback = Some(Err(format!("Falha ao salvar: {err}")));
+                match std::fs::write(&save_path, &script_state.code_buffer) {
+                    Ok(()) => {
+                        script_state.dirty = false;
+                        script_state.refresh_disk_scripts();
+                        script_state.compile_feedback =
+                            Some(Ok(format!("Salvo em {}", save_path.display())));
+                        state
+                            .console
+                            .info("Script", format!("Arquivo salvo: {}", save_path.display()));
+                    }
+                    Err(err) => {
+                        script_state.compile_feedback = Some(Err(format!("Falha ao salvar: {err}")));
+                    }
                 }
+            } else {
+                script_state.compile_feedback = Some(Err(
+                    "Abra ou crie um projeto antes de salvar scripts em disco.".to_string(),
+                ));
             }
         }
 

@@ -1,0 +1,31 @@
+{
+  "name": "Velvet Cloth",
+  "base_color": [
+    0.36,
+    0.06,
+    0.48
+  ],
+  "metallic": 0.0,
+  "roughness": 0.85,
+  "subsurface": 0.0,
+  "specular": 0.2,
+  "specular_tint": 0.0,
+  "anisotropic": 0.0,
+  "sheen": 1.0,
+  "sheen_tint": 0.6,
+  "clearcoat": 0.0,
+  "clearcoat_roughness": 0.03,
+  "ior": 1.5,
+  "transmission": 0.0,
+  "emission": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "emission_strength": 0.0,
+  "normal_scale": 1.0,
+  "base_color_tex": null,
+  "normal_tex": null,
+  "metallic_roughness_tex": null,
+  "emissive_tex": null
+}

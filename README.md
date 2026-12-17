@@ -1,22 +1,23 @@
 # PathEngine — PathGame Studio 3D
 
-Engine 3D em Rust com pipeline focado em **Path Tracing PBR (Disney Principled BSDF)**, janela de **Editor sempre em Rasterização rápida** e janela de **Play dedicada em Path Tracer**.
+Engine 3D em Rust com pipeline focado em **Path Tracing PBR (Disney Principled BSDF)**, janela de **Editor sempre em Rasterização rápida** (abrindo sempre em branco) e janela de **Play dedicada em Path Tracer**.
 
 ## Principais Recursos
 
+- **Início em Branco & Projetos Isolados**:
+  - Ao abrir o **PathGame Studio**, o editor inicia completamente em branco (sem projeto aberto e sem criar pastas soltas na raiz).
+  - Use **Arquivo → Novo Projeto...**, **Arquivo → Abrir Projeto...** ou **Arquivo → Abrir Projeto de Exemplo (Colina do Sino)** (também disponível na tela inicial).
+- **Projeto de Exemplo (`examples/ColinaDoSino/`)**:
+  - Todos os assets de exemplo criados (15 scripts Rhai, modelo `arcane_relic.glb`, materiais Disney PBR `.mat.json`, fases **Colina do Sino — Fase 1-1** e **Pátio Prismático**) ficam organizados na pasta [`examples/ColinaDoSino/`](./examples/ColinaDoSino).
 - **Renderização & Integradores**:
   - **ReSTIR PT**, **ReSTIR DI**, **Path Tracing + NEE** e **Pure Path Tracing (MIS)** (amostragem aleatória de 1 fonte de luz por bounce com Power Heuristic).
   - **Denoisers**: **SVGF (Temporal + À-Trous)**, **NVIDIA OptiX AI Denoiser** (carregado dinamicamente via `libcuda.so.1` / `libnvoptix.so.1`, com fallback automático para SVGF) ou Desligado.
   - **Tone Mapping**: AgX, ACES Filmic e Reinhard.
   - **Editor** em Rasterização simples (com suporte a transparência) e **Play Mode** em janela separada configurável (padrão `888×500`).
-- **Materiais, Geometria & Pelos**:
-  - Lista de presets **Disney PBR** (opacos e transparentes) com edição individual por objeto.
-  - Sistema de **Pelos/Fur** procedural configurável (gravidade, comprimento e animação).
-- **Cena, Assets & Animação**:
-  - Árvore de objetos hierárquica e sistema de **Prefabs** estilo Unity (arrastar e soltar).
-  - Importação de modelos **FBX** (binário/ASCII já animados), **GLB** e **GLTF** com esqueletos e clips.
-  - Editor de animação com esqueleto, janela de **Scripts Rhai** (controle por scripts), janela de **Materiais** e **Áudio espacial** (`PulseAudio` dinâmico).
-  - Física 3D com `rapier3d` e controles exclusivos para **Mouse e Teclado**.
+- **Materiais, Geometria, Animação & Gameplay**:
+  - Presets **Disney PBR** (opacos e transparentes) com cópia individual por objeto + **Pelos/Fur** procedural (gravidade, tamanho e animação).
+  - Árvore de objetos, **Prefabs** estilo Unity (arrastar e soltar), importação de **FBX** (binário/ASCII já animados), **GLB** e **GLTF**.
+  - Editor de animação com esqueleto, janela de **Scripts Rhai**, janela de **Materiais**, **Áudio espacial**, física `rapier3d` e controles exclusivos de **Mouse e Teclado**.
 
 ## Instalação no Ubuntu
 
@@ -24,7 +25,6 @@ Engine 3D em Rust com pipeline focado em **Path Tracing PBR (Disney Principled B
 ```bash
 git clone https://github.com/habeascorpse2/PathEngine.git
 cd PathEngine
-chmod +x install.sh
 ./install.sh
 ```
 

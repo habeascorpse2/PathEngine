@@ -35,6 +35,7 @@ pub struct CliArgs {
     pub denoiser: bool,
     pub denoiser_mode: DenoiserMode,
     pub tonemap: ToneMapMode,
+    pub export_example: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -51,6 +52,7 @@ impl Default for CliArgs {
             denoiser: true,
             denoiser_mode: DenoiserMode::Svgf,
             tonemap: ToneMapMode::AgX,
+            export_example: None,
         }
     }
 }
@@ -199,6 +201,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 };
                 i += 2;
             }
+            "--export-example" => {
+                let v = next_val(i, "--export-example")?;
+                out.export_example = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--help" | "-h" => {
                 return Err(help_text());
             }
@@ -225,6 +232,7 @@ pub fn help_text() -> String {
         "  --character <marco|aegis|lyra> Target character & framing (default: marco)",
         "  --denoiser <mode>        on | off | svgf | optix (default: svgf)",
         "  --tonemap <mode>           agx | aces | reinhard (default: agx)",
+        "  --export-example <dir>     Exporta projeto de exemplo completo para <dir>",
     ]
     .join("\n")
 }

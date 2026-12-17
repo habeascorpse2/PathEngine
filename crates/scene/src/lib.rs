@@ -20,7 +20,10 @@ pub use primitives::{
     create_archway, create_box, create_capsule, create_cube, create_cylinder, create_pedestal,
     create_plane, create_uv_sphere,
 };
-pub use serialization::{from_json_string, load_scene_json, save_scene_json, to_json_string};
+pub use serialization::{
+    from_json_string, load_scene_json, save_scene_json, save_scene_json_compact,
+    to_compact_json_string, to_json_string,
+};
 
 #[cfg(test)]
 mod tests {

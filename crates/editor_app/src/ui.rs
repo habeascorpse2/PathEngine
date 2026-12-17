@@ -25,8 +25,8 @@ use crate::anim_editor::{
     draw_animation_editor, draw_skeleton_overlay, AnimationEditorState,
 };
 use crate::asset_manager::{
-    draw_asset_manager, import_any_asset, open_folder_in_file_manager, project_assets_abs_dir,
-    AssetAction, AssetManagerState,
+    active_assets_dir, default_example_project_dir, draw_asset_manager, import_any_asset,
+    open_folder_in_file_manager, project_assets_abs_dir, AssetAction, AssetManagerState,
 };
 use crate::audio_window::{draw_audio_window, AudioWindowState};
 use crate::dnd::{draw_active_drag_tooltip, StudioDragPayload};
@@ -267,6 +267,15 @@ pub fn draw_studio_ui(
     out
 }
 
+fn refresh_after_project_change(state: &EngineState, ui_state: &mut StudioUiState) {
+    ui_state.asset_manager.refresh_disk_assets();
+    ui_state.script_editor.refresh_disk_scripts();
+    ui_state.anim_editor.target_entity = state
+        .scene
+        .get(state.active_character)
+        .map(|_| state.active_character);
+}
+
 fn draw_top_panel(
     ui: &mut Ui,
     state: &mut EngineState,
@@ -291,6 +300,49 @@ fn draw_top_panel(
                 ui.separator();
 
                 ui.menu_button("Arquivo", |ui| {
+                    if ui.button("Novo Projeto...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            match state.create_new_project(&dir) {
+                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                Err(err) => state.console.error("Projeto", err),
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Abrir Projeto...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            match state.open_project_dir(&dir) {
+                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                Err(err) => state.console.error("Projeto", err),
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .button("Abrir Projeto de Exemplo (Colina do Sino)")
+                        .clicked()
+                    {
+                        if let Some(example_dir) = default_example_project_dir() {
+                            match state.open_project_dir(&example_dir) {
+                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                Err(err) => state.console.error("Projeto", err),
+                            }
+                        } else {
+                            state.console.warn(
+                                "Projeto",
+                                "Pasta 'examples/ColinaDoSino' não encontrada.",
+                            );
+                        }
+                        ui.close();
+                    }
+                    if state.project_dir.is_some()
+                        && ui.button("Fechar Projeto (Em Branco)").clicked()
+                    {
+                        state.close_project();
+                        refresh_after_project_change(state, ui_state);
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Importar Modelo 3D (FBX / GLB / GLTF)...").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Modelos 3D (FBX, glTF, GLB)", &["fbx", "glb", "gltf"])
@@ -342,7 +394,14 @@ fn draw_top_panel(
                         ui.close();
                     }
                     if ui.button("Abrir Pasta do Projeto (assets/)").clicked() {
-                        open_folder_in_file_manager(&project_assets_abs_dir());
+                        if let Some(abs) = project_assets_abs_dir() {
+                            open_folder_in_file_manager(&abs);
+                        } else {
+                            state.console.warn(
+                                "Projeto",
+                                "Nenhum projeto aberto. Abra ou crie um projeto primeiro.",
+                            );
+                        }
                         ui.close();
                     }
                     ui.separator();
@@ -356,14 +415,17 @@ fn draw_top_panel(
 
                 ui.menu_button("Cena", |ui| {
                     ui.label(RichText::new("Carregar Preset:").size(11.5).color(Color32::GRAY));
-                    for preset in [ScenePreset::World1_1, ScenePreset::PrismaticCourtyard] {
+                    for preset in [
+                        ScenePreset::Empty,
+                        ScenePreset::World1_1,
+                        ScenePreset::PrismaticCourtyard,
+                    ] {
                         if ui
                             .selectable_label(state.scene_preset == preset, preset.display_name())
                             .clicked()
                         {
                             state.load_preset(preset);
-                            ui_state.anim_editor.target_entity = Some(state.active_character);
-                            ui_state.asset_manager.refresh_disk_assets();
+                            refresh_after_project_change(state, ui_state);
                             ui.close();
                         }
                     }
@@ -646,9 +708,14 @@ fn draw_object_inspector_tab(
             });
         ui.add_space(4.0);
     } else if ui.small_button("◆ Salvar Objeto como Prefab").clicked() {
-        let dir = std::path::Path::new("assets/Prefabs");
-        if state.save_entity_as_prefab(sel_id, dir).is_ok() {
-            ui_state.asset_manager.refresh_disk_assets();
+        if let Some(dir) = active_assets_dir().map(|d| d.join("Prefabs")) {
+            if state.save_entity_as_prefab(sel_id, &dir).is_ok() {
+                ui_state.asset_manager.refresh_disk_assets();
+            }
+        } else {
+            state
+                .console
+                .warn("Prefab", "Abra ou crie um projeto antes de salvar prefabs.");
         }
     }
 
@@ -1572,6 +1639,30 @@ fn draw_bottom_panel(ui: &mut Ui, state: &mut EngineState, ui_state: &mut Studio
                                 ui_state.anim_editor.target_entity = Some(eid);
                                 ui_state.bottom_tab = BottomTab::Animation;
                             }
+                            AssetAction::OpenProjectDialog => {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    match state.open_project_dir(&dir) {
+                                        Ok(_) => refresh_after_project_change(state, ui_state),
+                                        Err(err) => state.console.error("Projeto", err),
+                                    }
+                                }
+                            }
+                            AssetAction::NewProjectDialog => {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    match state.create_new_project(&dir) {
+                                        Ok(_) => refresh_after_project_change(state, ui_state),
+                                        Err(err) => state.console.error("Projeto", err),
+                                    }
+                                }
+                            }
+                            AssetAction::OpenExampleProject => {
+                                if let Some(dir) = default_example_project_dir() {
+                                    match state.open_project_dir(&dir) {
+                                        Ok(_) => refresh_after_project_change(state, ui_state),
+                                        Err(err) => state.console.error("Projeto", err),
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1810,7 +1901,72 @@ fn draw_center_viewport(
                 }
             }
             let _ = stats;
-    draw_editor_viewport_hint(ui.ctx(), resp.rect, state);
+            draw_editor_viewport_hint(ui.ctx(), resp.rect, state);
+
+            if state.project_dir.is_none() && state.scene.nodes().is_empty() {
+                Area::new(Id::unique("editor_blank_welcome_overlay"))
+                    .fixed_pos(Pos2::new(
+                        resp.rect.center().x - 210.0,
+                        resp.rect.center().y - 95.0,
+                    ))
+                    .show(ui.ctx(), |ui| {
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 228))
+                            .corner_radius(CornerRadius::same(12))
+                            .stroke(Stroke::new(1.5, Color32::from_rgb(80, 175, 230)))
+                            .inner_margin(Margin::symmetric(20, 16))
+                            .show(ui, |ui| {
+                                ui.set_width(380.0);
+                                ui.label(
+                                    RichText::new("PathGame Studio — Editor em Branco")
+                                        .strong()
+                                        .size(16.0)
+                                        .color(Color32::from_rgb(115, 220, 255)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Nenhum projeto aberto. Crie um novo projeto, abra uma pasta existente ou explore o projeto de exemplo em examples/ColinaDoSino.")
+                                        .size(12.0)
+                                        .color(Color32::LIGHT_GRAY),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Novo Projeto...").clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                            match state.create_new_project(&dir) {
+                                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                                Err(err) => state.console.error("Projeto", err),
+                                            }
+                                        }
+                                    }
+                                    if ui.button("Abrir Projeto...").clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                            match state.open_project_dir(&dir) {
+                                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                                Err(err) => state.console.error("Projeto", err),
+                                            }
+                                        }
+                                    }
+                                    if default_example_project_dir().is_some()
+                                        && ui
+                                            .button(
+                                                RichText::new("Abrir Projeto de Exemplo (Colina do Sino)")
+                                                    .strong()
+                                                    .color(Color32::from_rgb(120, 240, 165)),
+                                            )
+                                            .clicked()
+                                    {
+                                        if let Some(dir) = default_example_project_dir() {
+                                            match state.open_project_dir(&dir) {
+                                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                                Err(err) => state.console.error("Projeto", err),
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            }
         }
     });
 

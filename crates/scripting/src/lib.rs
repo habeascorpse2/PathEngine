@@ -61,7 +61,7 @@ mod tests {
 
     fn asset_script_path(file_name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/scripts")
+            .join("../../examples/ColinaDoSino/assets/scripts")
             .join(file_name)
     }
 

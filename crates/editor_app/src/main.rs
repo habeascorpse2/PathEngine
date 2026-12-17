@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use editor_app::app::{run_headless_screenshot, run_studio_app};
+use editor_app::app::{export_example_project, run_headless_screenshot, run_studio_app};
 use editor_app::cli::parse_cli_args;
 
 fn main() -> ExitCode {
@@ -21,7 +21,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = if args.screenshot.is_some() {
+    let result = if let Some(ref example_dir) = args.export_example {
+        export_example_project(example_dir)
+    } else if args.screenshot.is_some() {
         run_headless_screenshot(&args)
     } else {
         run_studio_app()

@@ -8,12 +8,15 @@ use egui::{
 use engine_core::{DisneyMaterial, EntityId, MaterialId, MaterialPresetCategory, TextureId};
 use scene::SceneGraph;
 
-use crate::asset_manager::{import_texture_file, scan_assets_dir, DiskAssetKind};
+use crate::asset_manager::{active_assets_dir, import_texture_file, scan_assets_dir, DiskAssetKind};
 use crate::dnd::StudioDragPayload;
 use crate::engine_state::EngineState;
 
 pub const MATERIAL_EXTENSION: &str = "mat.json";
-const MATERIALS_DIR: &str = "assets/Materials";
+
+fn active_materials_dir() -> Option<PathBuf> {
+    active_assets_dir().map(|d| d.join("Materials"))
+}
 
 /// Persistent UI state for the Floating Material Editor window.
 #[derive(Debug, Clone)]
@@ -72,9 +75,8 @@ pub fn make_entity_material_unique(scene: &mut SceneGraph, entity: EntityId) -> 
     Some(new_id)
 }
 
-/// Ensures starter realistic Disney PBR `.mat.json` files exist inside `assets/Materials`.
-pub fn ensure_starter_materials() {
-    let dir = Path::new(MATERIALS_DIR);
+/// Ensures starter realistic Disney PBR `.mat.json` files exist inside `dir`.
+pub fn ensure_starter_materials_in(dir: &Path) {
     let has_existing = scan_assets_dir(dir)
         .into_iter()
         .any(|e| e.kind == DiskAssetKind::Material);
@@ -98,6 +100,13 @@ pub fn ensure_starter_materials() {
     ];
     for (fname, mat) in starters {
         let _ = save_material_json(&mat, &dir.join(fname));
+    }
+}
+
+/// Ensures starter `.mat.json` files exist for the active project (no-op when blank).
+pub fn ensure_starter_materials() {
+    if let Some(dir) = active_materials_dir() {
+        ensure_starter_materials_in(&dir);
     }
 }
 
@@ -326,7 +335,9 @@ fn draw_material_editor_contents(
         ui.separator();
         ui.label(RichText::new("Arquivos (.mat.json)").strong());
         let disk_scroll_h = ui.available_height().max(48.0);
-        let disk_mats = scan_assets_dir(Path::new(MATERIALS_DIR));
+        let disk_mats = active_materials_dir()
+            .map(|d| scan_assets_dir(&d))
+            .unwrap_or_default();
         ScrollArea::vertical()
             .id_salt("mat_win_disk_scroll")
             .max_height(disk_scroll_h)
@@ -403,18 +414,24 @@ fn draw_material_editor_contents(
                 }
             }
             if ui.button("Salvar .mat.json em Assets").clicked() {
-                let clean: String = mat
-                    .name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect();
-                let fname = format!("{}.mat.json", if clean.is_empty() { "Material" } else { &clean });
-                let save_path = PathBuf::from(MATERIALS_DIR).join(&fname);
-                match save_material_json(&mat, &save_path) {
-                    Ok(()) => {
-                        mat_state.status = Some(format!("Salvo em '{}'.", save_path.display()));
+                if let Some(mat_dir) = active_materials_dir() {
+                    let clean: String = mat
+                        .name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let fname = format!("{}.mat.json", if clean.is_empty() { "Material" } else { &clean });
+                    let save_path = mat_dir.join(&fname);
+                    match save_material_json(&mat, &save_path) {
+                        Ok(()) => {
+                            mat_state.status = Some(format!("Salvo em '{}'.", save_path.display()));
+                        }
+                        Err(err) => mat_state.status = Some(err),
                     }
-                    Err(err) => mat_state.status = Some(err),
+                } else {
+                    mat_state.status = Some(
+                        "Abra ou crie um projeto antes de salvar materiais em disco.".to_string(),
+                    );
                 }
             }
         });
