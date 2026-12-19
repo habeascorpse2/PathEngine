@@ -11,13 +11,13 @@ use egui::{
 };
 use engine_core::{
     DenoiserMode, DisneyMaterial, IntegratorMode, LightData, LightKind, MaterialPresetCategory,
-    ToneMapMode, ViewportRenderMode,
+    ToneMapMode,
 };
 use glam::{EulerRot, Quat, Vec3};
 use renderer::RendererStats;
 use scene::{
     apply_prefab_overrides, revert_prefab_instance, unpack_prefab, AudioComp, BodyKind,
-    ColliderShape, FurComp, PhysicsComp, ScriptComp,
+    CameraComp, ColliderShape, FurComp, PhysicsComp, ScriptComp,
 };
 use scripting::LogLevel;
 
@@ -25,23 +25,24 @@ use crate::anim_editor::{
     draw_animation_editor, draw_skeleton_overlay, AnimationEditorState,
 };
 use crate::asset_manager::{
-    active_assets_dir, default_example_project_dir, draw_asset_manager, import_any_asset,
-    open_folder_in_file_manager, project_assets_abs_dir, AssetAction, AssetManagerState,
+    active_assets_dir, deadspace_example_project_dir, default_example_project_dir,
+    draw_asset_manager, import_any_asset, open_folder_in_file_manager, project_assets_abs_dir,
+    AssetAction, AssetManagerState,
 };
 use crate::audio_window::{draw_audio_window, AudioWindowState};
 use crate::dnd::{draw_active_drag_tooltip, StudioDragPayload};
 use crate::engine_state::{valid_parent_candidates, EngineState, ScenePreset, SpawnPrimitiveKind};
 use crate::fur::remove_fur_from_entity;
 use crate::gizmo::{
-    draw_gizmo_toolbar, draw_transform_gizmo, handle_gizmo_shortcuts, ray_plane_intersection,
-    viewport_pos_to_ray, GizmoState,
+    draw_gizmo_toolbar, draw_scene_helper_overlays, draw_transform_gizmo, handle_gizmo_shortcuts,
+    ray_plane_intersection, viewport_pos_to_ray, GizmoState,
 };
 use crate::hierarchy::{draw_hierarchy_panel, HierarchyAction, HierarchyState};
 use crate::material_editor::{
     apply_preset_to_entity_unique, draw_material_editor_window, load_material_json,
     make_entity_material_unique, MaterialEditorState,
 };
-use crate::script_editor::{draw_script_editor_window, ScriptEditorState};
+use crate::script_editor::{draw_script_editor_window, ScriptEditorState, ScriptTarget};
 
 /// Active tab in the right-hand Inspector panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,7 +69,6 @@ pub struct StudioUiState {
     pub window_scripts_open: bool,
     pub window_materials_open: bool,
     pub window_audio_open: bool,
-    pub window_render_options_open: bool,
     pub inspector_preset_cat: MaterialPresetCategory,
     pub inspector_preset_idx: usize,
     pub show_info_logs: bool,
@@ -91,7 +91,6 @@ impl Default for StudioUiState {
             window_scripts_open: false,
             window_materials_open: false,
             window_audio_open: false,
-            window_render_options_open: false,
             inspector_preset_cat: MaterialPresetCategory::All,
             inspector_preset_idx: 0,
             show_info_logs: true,
@@ -255,16 +254,86 @@ pub fn draw_studio_ui(
         state,
         &mut ui_state.audio_window,
     );
-    draw_render_options_window(
-        ui.ctx(),
-        &mut ui_state.window_render_options_open,
-        state,
-    );
+
+    if !state.play_mode
+        && ui.input(|i| i.modifiers.command && i.key_pressed(Key::S))
+    {
+        save_project_with_ui(state, ui_state);
+    }
 
     // Floating drag-and-drop badge across panels
     draw_active_drag_tooltip(ui.ctx());
 
     out
+}
+
+fn save_project_with_ui(state: &mut EngineState, ui_state: &mut StudioUiState) {
+    if state.play_mode {
+        state
+            .console
+            .warn("Projeto", "Pare o Modo Play antes de salvar o projeto.");
+        return;
+    }
+
+    // Flush dirty Script Editor buffer before persisting scene/project.
+    if ui_state.script_editor.dirty {
+        match ui_state.script_editor.target.clone() {
+            Some(ScriptTarget::Entity(eid)) => {
+                let code = ui_state.script_editor.code_buffer.clone();
+                let name = ui_state.script_editor.script_name.clone();
+                if let Some(sc) = state.scene.get_mut(eid).and_then(|n| n.script.as_mut()) {
+                    sc.name = name;
+                    sc.source = code;
+                }
+                ui_state.script_editor.dirty = false;
+            }
+            Some(ScriptTarget::File(path)) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, &ui_state.script_editor.code_buffer) {
+                    Ok(()) => {
+                        ui_state.script_editor.dirty = false;
+                    }
+                    Err(err) => {
+                        state
+                            .console
+                            .error("Script", format!("Falha ao salvar '{}': {err}", path.display()));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    // Flush inline Inspector script buffer if editing an entity with a script.
+    if let Some(sel) = state.selected_entity {
+        if let Some(sc) = state.scene.get_mut(sel).and_then(|n| n.script.as_mut()) {
+            if !state.script_edit_buf.is_empty() && sc.source != state.script_edit_buf {
+                sc.source = state.script_edit_buf.clone();
+            }
+        }
+    }
+
+    if state.project_dir.is_none() {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            if let Err(err) = state.initialize_project_in_dir_keeping_scene(&dir) {
+                state.console.error("Projeto", err);
+            } else {
+                ui_state.asset_manager.refresh_disk_assets();
+                ui_state.script_editor.refresh_disk_scripts();
+            }
+        }
+        return;
+    }
+
+    match state.save_project() {
+        Ok(_) => {
+            ui_state.asset_manager.refresh_disk_assets();
+            ui_state.script_editor.refresh_disk_scripts();
+        }
+        Err(err) => state.console.error("Projeto", err),
+    }
 }
 
 fn refresh_after_project_change(state: &EngineState, ui_state: &mut StudioUiState) {
@@ -335,11 +404,32 @@ fn draw_top_panel(
                         }
                         ui.close();
                     }
+                    if ui
+                        .button("Abrir Projeto de Exemplo (USG Acheron — Dead Space)")
+                        .clicked()
+                    {
+                        if let Some(example_dir) = deadspace_example_project_dir() {
+                            match state.open_project_dir(&example_dir) {
+                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                Err(err) => state.console.error("Projeto", err),
+                            }
+                        } else {
+                            state.console.warn(
+                                "Projeto",
+                                "Pasta 'examples/EstacaoAcheron' não encontrada.",
+                            );
+                        }
+                        ui.close();
+                    }
                     if state.project_dir.is_some()
                         && ui.button("Fechar Projeto (Em Branco)").clicked()
                     {
                         state.close_project();
                         refresh_after_project_change(state, ui_state);
+                        ui.close();
+                    }
+                    if ui.button("Salvar Projeto (Ctrl+S)").clicked() {
+                        save_project_with_ui(state, ui_state);
                         ui.close();
                     }
                     ui.separator();
@@ -419,6 +509,7 @@ fn draw_top_panel(
                         ScenePreset::Empty,
                         ScenePreset::World1_1,
                         ScenePreset::PrismaticCourtyard,
+                        ScenePreset::DeadSpaceStation,
                     ] {
                         if ui
                             .selectable_label(state.scene_preset == preset, preset.display_name())
@@ -439,6 +530,7 @@ fn draw_top_panel(
                             ("Luz Pontual", SpawnPrimitiveKind::PointLight),
                             ("Luz de Área", SpawnPrimitiveKind::AreaLight),
                             ("Luz Direcional", SpawnPrimitiveKind::DirectionalLight),
+                            ("Câmera", SpawnPrimitiveKind::Camera),
                             ("Emissor de Áudio", SpawnPrimitiveKind::AudioEmitter),
                             ("Objeto Vazio", SpawnPrimitiveKind::Empty),
                         ] {
@@ -453,12 +545,12 @@ fn draw_top_panel(
                 ui.menu_button("Renderização", |ui| {
                     if ui
                         .selectable_label(
-                            ui_state.window_render_options_open,
-                            "⚙ Opções de Renderização (Path Tracer & Janela Play)...",
+                            ui_state.inspector_tab == InspectorTab::RenderPathTracer,
+                            "⚙ Opções de Renderização (no Inspetor)",
                         )
                         .clicked()
                     {
-                        ui_state.window_render_options_open = !ui_state.window_render_options_open;
+                        ui_state.inspector_tab = InspectorTab::RenderPathTracer;
                         ui.close();
                     }
                     ui.separator();
@@ -481,7 +573,7 @@ fn draw_top_panel(
                             }
                         }
                     });
-                    ui.menu_button("Resolução da Janela Play", |ui| {
+                    ui.menu_button("Resolução do Play", |ui| {
                         for &(lbl, w, h) in &[
                             ("360p (640×360)", 640u32, 360u32),
                             ("500p (888×500 — Padrão)", 888, 500),
@@ -546,10 +638,13 @@ fn draw_top_panel(
                         ui.close();
                     }
                     if ui
-                        .selectable_label(ui_state.window_render_options_open, "Opções de Renderização")
+                        .selectable_label(
+                            ui_state.inspector_tab == InspectorTab::RenderPathTracer,
+                            "Opções de Renderização",
+                        )
                         .clicked()
                     {
-                        ui_state.window_render_options_open = !ui_state.window_render_options_open;
+                        ui_state.inspector_tab = InspectorTab::RenderPathTracer;
                         ui.close();
                     }
                     ui.separator();
@@ -639,13 +734,25 @@ fn draw_right_panel(ui: &mut Ui, state: &mut EngineState, ui_state: &mut StudioU
         .default_size(345.0)
         .size_range(260.0..=520.0)
         .show(ui, |ui| {
-            ui.heading("Inspetor");
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut ui_state.inspector_tab,
+                    InspectorTab::Object,
+                    RichText::new("Inspetor").strong(),
+                );
+                ui.selectable_value(
+                    &mut ui_state.inspector_tab,
+                    InspectorTab::RenderPathTracer,
+                    RichText::new("Renderização").strong(),
+                );
+            });
             ui.separator();
 
             ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_object_inspector_tab(ui, state, ui_state);
+                .show(ui, |ui| match ui_state.inspector_tab {
+                    InspectorTab::Object => draw_object_inspector_tab(ui, state, ui_state),
+                    InspectorTab::RenderPathTracer => draw_render_config_tab(ui, state),
                 });
         });
 }
@@ -801,6 +908,9 @@ fn draw_object_inspector_tab(
                 );
                 if let Some(n) = state.scene.get_mut(sel_id) {
                     n.local_transform.rotation = new_rot.normalize();
+                    if let Some(cam) = n.camera.as_mut() {
+                        cam.look_target = None;
+                    }
                 }
                 transform_changed = true;
             }
@@ -1391,6 +1501,60 @@ fn draw_object_inspector_tab(
         }
     }
 
+    // Camera component
+    if let Some(mut cam_comp) = snapshot.camera.clone() {
+        let mut remove_cam = false;
+        let mut set_main = false;
+        ui.collapsing("Câmera", |ui| {
+            let mut is_main = cam_comp.is_main;
+            if ui.checkbox(&mut is_main, "Câmera Principal (Play Mode)").changed() && is_main {
+                set_main = true;
+            }
+            ui.add(Slider::new(&mut cam_comp.fov_y_deg, 15.0..=120.0).text("FOV Vertical (°)"));
+            ui.horizontal(|ui| {
+                ui.label("Near:");
+                ui.add(DragValue::new(&mut cam_comp.near).speed(0.01).range(0.01..=10.0));
+                ui.label("Far:");
+                ui.add(DragValue::new(&mut cam_comp.far).speed(1.0).range(1.0..=5000.0));
+            });
+            ui.separator();
+            ui.checkbox(&mut cam_comp.occluder_culling, "Culling de Objetos Obstrutores");
+            if cam_comp.occluder_culling {
+                ui.add(
+                    Slider::new(&mut cam_comp.near_cull_distance, 0.3..=4.0)
+                        .text("Distância Near Cull (m)"),
+                );
+                ui.add(
+                    Slider::new(&mut cam_comp.sightline_cull_radius, 0.1..=1.5)
+                        .text("Raio Linha de Visão (m)"),
+                );
+            }
+            if ui.small_button("Remover Câmera").clicked() {
+                remove_cam = true;
+            }
+        });
+        if remove_cam {
+            if let Some(n) = state.scene.get_mut(sel_id) {
+                n.camera = None;
+            }
+        } else {
+            if let Some(n) = state.scene.get_mut(sel_id) {
+                n.camera = Some(cam_comp);
+            }
+            if set_main {
+                state.set_main_camera(sel_id);
+            }
+        }
+    } else if ui.small_button("+ Adicionar Câmera").clicked() {
+        let has_main = state.main_camera_entity().is_some();
+        if let Some(n) = state.scene.get_mut(sel_id) {
+            n.camera = Some(CameraComp {
+                is_main: !has_main,
+                ..Default::default()
+            });
+        }
+    }
+
     if transform_changed {
         state.scene.propagate_transforms();
         state.physics.sync_from_scene(&state.scene);
@@ -1411,56 +1575,18 @@ fn edit_vec3_drags(ui: &mut Ui, v: &mut Vec3, speed: f32) -> bool {
     changed
 }
 
-fn draw_render_options_window(
-    ctx: &egui::Context,
-    open: &mut bool,
-    state: &mut EngineState,
-) {
-    if !*open {
-        return;
-    }
-    let screen_max = ctx.content_rect().size() - Vec2::splat(24.0);
-    egui::Window::new("Opções de Renderização")
-        .id(Id::unique("studio_win_render_options"))
-        .open(open)
-        .default_size([460.0, 560.0])
-        .min_size([360.0, 320.0])
-        .max_size(screen_max)
-        .vscroll(false)
-        .hscroll(false)
-        .resizable(true)
-        .collapsible(true)
-        .show(ctx, |ui| {
-            let max_rect = ui.available_rect_before_wrap();
-            let w = max_rect.width().max(240.0);
-            let h = max_rect.height().max(120.0);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect), |ui| {
-                ui.set_clip_rect(max_rect.intersect(ui.clip_rect()));
-                let scroll_h = ui.available_height().max(80.0);
-                ScrollArea::vertical()
-                    .id_salt("render_options_win_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        draw_render_config_tab(ui, state);
-                    });
-            });
-            ui.allocate_space(Vec2::new(w, h));
-        });
-}
-
 fn draw_render_config_tab(ui: &mut Ui, state: &mut EngineState) {
     let cfg = &mut state.render_config;
 
     ui.label(RichText::new("Pipeline de Renderização").strong());
     ui.label(
-        RichText::new("Editor: Rasterização fluida | Play Mode: Path Tracer completo em janela dedicada")
+        RichText::new("Editor: Rasterização fluida (MSAA 4×) | Play Mode: Path Tracer integrado + TAA")
             .size(11.5)
             .color(Color32::from_rgb(130, 220, 255)),
     );
     ui.separator();
 
-    ui.label(RichText::new("Janela do Play Mode (Padrão 500p)").strong());
+    ui.label(RichText::new("Resolução do Player Integrado (Padrão 500p)").strong());
     ui.horizontal_wrapped(|ui| {
         for &(lbl, pw, ph) in &[
             ("360p (640×360)", 640u32, 360u32),
@@ -1497,6 +1623,13 @@ fn draw_render_config_tab(ui: &mut Ui, state: &mut EngineState) {
     if cfg.integrator == IntegratorMode::PurePathTracing {
         ui.label(
             RichText::new("MIS com sampling de 1 fonte de luz aleatória por bounce (Power Heuristic)")
+                .size(11.0)
+                .color(Color32::from_rgb(155, 225, 195)),
+        );
+    }
+    if cfg.integrator == IntegratorMode::ReStirPTEnhanced {
+        ui.label(
+            RichText::new("Mapa de duplicação 17×17, reuso espacial pareado com MIS recíproco, replay indireto, reamostragem vetorial e fallback de vetor de movimento.")
                 .size(11.0)
                 .color(Color32::from_rgb(155, 225, 195)),
         );
@@ -1543,6 +1676,12 @@ fn draw_render_config_tab(ui: &mut Ui, state: &mut EngineState) {
         }
     } else if cfg.effective_denoiser() == DenoiserMode::Svgf {
         ui.add(Slider::new(&mut cfg.denoise_iterations, 1..=8).text("À-Trous Iterações"));
+    } else if cfg.effective_denoiser() == DenoiserMode::Reblur {
+        ui.label(
+            RichText::new("WGSL próprio: acumulação temporal com reparo de histórico e filtro bilateral recorrente; inspirado no REBLUR.")
+                .size(11.0)
+                .color(Color32::from_rgb(155, 225, 195)),
+        );
     }
     ui.checkbox(&mut cfg.progressive_accumulate, "Acumulação Progressiva");
     ui.checkbox(&mut cfg.russian_roulette, "Russian Roulette");
@@ -1758,10 +1897,22 @@ fn draw_center_viewport(
         let avail_h = avail.y.max(1.0);
         let ppp = ui.ctx().pixels_per_point();
         let scale = state.render_config.resolution_scale.clamp(0.5, 1.0);
-        out.desired_render_size = [
-            ((avail_w * ppp * scale).round() as u32).max(16),
-            ((avail_h * ppp * scale).round() as u32).max(16),
-        ];
+        if state.play_mode {
+            let max_w = state.render_config.play_window_width.clamp(320, 3840) as f32;
+            let max_h = state.render_config.play_window_height.clamp(240, 2160) as f32;
+            let target_w = avail_w * ppp * scale;
+            let target_h = avail_h * ppp * scale;
+            let fit = (max_w / target_w.max(1.0)).min(max_h / target_h.max(1.0)).min(1.0);
+            out.desired_render_size = [
+                ((target_w * fit).round() as u32).max(16),
+                ((target_h * fit).round() as u32).max(16),
+            ];
+        } else {
+            out.desired_render_size = [
+                ((avail_w * ppp * scale).round() as u32).max(16),
+                ((avail_h * ppp * scale).round() as u32).max(16),
+            ];
+        }
         state.viewport_aspect = (avail_w / avail_h).max(1e-3);
 
         let tex_size = Vec2::new(
@@ -1777,29 +1928,9 @@ fn draw_center_viewport(
         out.viewport_hovered = resp.hovered();
 
         if state.play_mode {
-            Area::new(Id::unique("editor_play_running_overlay"))
-                .fixed_pos(Pos2::new(resp.rect.center().x - 165.0, resp.rect.center().y - 38.0))
-                .show(ui.ctx(), |ui| {
-                    Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 215))
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(95, 205, 255)))
-                        .inner_margin(Margin::symmetric(16, 12))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "▶ Jogo em execução (Janela Play {}×{} — Path Tracer)",
-                                    state.render_config.play_window_width,
-                                    state.render_config.play_window_height
-                                ))
-                                .strong()
-                                .color(Color32::from_rgb(120, 235, 160)),
-                            );
-                            if ui.button("⏹ Parar Play Mode (F5)").clicked() {
-                                state.exit_play_mode();
-                            }
-                        });
-                });
+            if resp.clicked() {
+                out.viewport_clicked_in_play = true;
+            }
         } else {
             let cam = state.current_camera_state();
             handle_gizmo_shortcuts(ui.ctx(), state, &mut ui_state.gizmo, resp.hovered());
@@ -1817,7 +1948,7 @@ fn draw_center_viewport(
             if let Some(payload) = resp.dnd_release_payload::<StudioDragPayload>() {
                 let drop_pos_2d = ui.input(|i| i.pointer.hover_pos()).unwrap_or(resp.rect.center());
                 let ray = viewport_pos_to_ray(&cam, resp.rect, drop_pos_2d);
-                let hit = state.physics.raycast_pick_entity(ray, 200.0);
+                let hit = state.pick_entity_from_ray(ray, 200.0);
                 let world_pos = hit
                     .map(|(_, p, _)| p)
                     .or_else(|| ray_plane_intersection(ray, Vec3::ZERO, Vec3::Y))
@@ -1901,7 +2032,7 @@ fn draw_center_viewport(
                 }
             }
             let _ = stats;
-            draw_editor_viewport_hint(ui.ctx(), resp.rect, state);
+            draw_scene_helper_overlays(ui.ctx(), resp.rect, &cam, state);
 
             if state.project_dir.is_none() && state.scene.nodes().is_empty() {
                 Area::new(Id::unique("editor_blank_welcome_overlay"))
@@ -1963,6 +2094,22 @@ fn draw_center_viewport(
                                             }
                                         }
                                     }
+                                    if deadspace_example_project_dir().is_some()
+                                        && ui
+                                            .button(
+                                                RichText::new("USG Acheron (Dead Space)")
+                                                    .strong()
+                                                    .color(Color32::from_rgb(255, 165, 85)),
+                                            )
+                                            .clicked()
+                                    {
+                                        if let Some(dir) = deadspace_example_project_dir() {
+                                            match state.open_project_dir(&dir) {
+                                                Ok(_) => refresh_after_project_change(state, ui_state),
+                                                Err(err) => state.console.error("Projeto", err),
+                                            }
+                                        }
+                                    }
                                 });
                             });
                     });
@@ -1974,195 +2121,4 @@ fn draw_center_viewport(
     if state.play_mode && ui.input(|i| i.key_pressed(Key::Tab)) {
         ui.ctx().memory_mut(|m| m.surrender_focus(Id::NULL));
     }
-}
-
-fn draw_play_mode_hud(
-    ctx: &egui::Context,
-    rect: Rect,
-    state: &EngineState,
-    stats: RendererStats,
-) {
-    let char_name = state
-        .scene
-        .get(state.active_character)
-        .and_then(|n| n.character.as_ref())
-        .map(|c| c.display_name.as_str())
-        .unwrap_or("Personagem");
-
-    let mode_summary = match state.render_config.viewport_mode {
-        ViewportRenderMode::Raster => "Modo: Rasterização".to_string(),
-        ViewportRenderMode::PathTracer => format!(
-            "Integrador: {} | Denoiser: {} | SPP: {}",
-            state.render_config.integrator.display_name(),
-            state.render_config.effective_denoiser().display_name(),
-            stats.accum_frames
-        ),
-    };
-    let lock_hint = if state.input.is_cursor_locked() {
-        "Mouse Travado (Esc para soltar)"
-    } else {
-        "Clique no Viewport para controlar câmera"
-    };
-
-    Area::new(Id::unique("play_mode_hud_top"))
-        .fixed_pos(Pos2::new(rect.min.x + 14.0, rect.min.y + 12.0))
-        .interactable(false)
-        .show(ctx, |ui| {
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 195))
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(70, 175, 225)))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    if let (Some(line1), Some(line2)) =
-                        (&state.script_hud_line1, &state.script_hud_line2)
-                    {
-                        ui.label(
-                            RichText::new(line1)
-                                .strong()
-                                .size(14.0)
-                                .color(Color32::from_rgb(255, 220, 115)),
-                        );
-                        ui.label(
-                            RichText::new(format!("{line2} | {mode_summary} | {lock_hint}"))
-                                .size(12.0)
-                                .color(Color32::from_rgb(185, 235, 200)),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!("▶ PLAY | {char_name}"))
-                                .strong()
-                                .size(14.0)
-                                .color(Color32::from_rgb(255, 220, 115)),
-                        );
-                        ui.label(
-                            RichText::new(format!("{mode_summary} | {lock_hint}"))
-                                .size(12.0)
-                                .color(Color32::from_rgb(185, 220, 245)),
-                        );
-                    }
-                });
-        });
-
-    if let Some((title, subtitle)) = &state.script_banner {
-        Area::new(Id::unique("world1_1_victory_banner"))
-            .fixed_pos(Pos2::new(rect.center().x - 190.0, rect.center().y - 60.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(15, 25, 20, 225))
-                    .corner_radius(CornerRadius::same(12))
-                    .stroke(Stroke::new(2.0, Color32::from_rgb(110, 245, 145)))
-                    .inner_margin(Margin::symmetric(20, 14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .strong()
-                                .size(22.0)
-                                .color(Color32::from_rgb(255, 225, 95)),
-                        );
-                        ui.label(
-                            RichText::new(subtitle)
-                                .size(13.5)
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new("F5 Voltar ao Editor")
-                                .size(12.0)
-                                .color(Color32::from_rgb(175, 230, 195)),
-                        );
-                    });
-            });
-    }
-
-    let controls_text = if state.platformer.is_some() {
-        "WASD Mover | Shift Correr | Espaço Pular | Ctrl+Espaço Salto Longo | Ctrl no Ar Ground Pound | F/Clique Poder | R Reiniciar | Esc Soltar"
-    } else {
-        "WASD Mover | Shift Correr | Espaço Pular | E Interagir | Esc Soltar Mouse"
-    };
-
-    Area::new(Id::unique("play_mode_hud_controls"))
-        .fixed_pos(Pos2::new(rect.min.x + 14.0, (rect.max.y - 42.0).max(rect.min.y + 70.0)))
-        .interactable(false)
-        .show(ctx, |ui| {
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 185))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(controls_text)
-                            .size(11.5)
-                            .color(Color32::from_rgb(225, 235, 245)),
-                    );
-                });
-        });
-}
-
-fn draw_editor_viewport_hint(ctx: &egui::Context, rect: Rect, state: &EngineState) {
-    let mode_text = "Rasterização (Editor) · F5 Jogar em Path Tracer";
-    let scene_label = state.scene_preset.display_name();
-    Area::new(Id::unique("editor_viewport_hint"))
-        .fixed_pos(Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0))
-        .interactable(false)
-        .show(ctx, |ui| {
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(14, 17, 23, 175))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{scene_label} | {mode_text} | LMB Selecionar | RMB+WASD/QE Voar | Alt+LMB/MMB Orbitar | Scroll Zoom",
-                        ))
-                        .size(11.5)
-                        .color(Color32::from_rgb(195, 215, 230)),
-                    );
-                });
-        });
-}
-
-/// Renders the dedicated Play Mode window content (full-frame Path Tracer image + HUD overlay)
-/// and returns `(desired_render_size, clicked_to_lock_cursor)`.
-pub fn draw_play_window_ui(
-    ui: &mut Ui,
-    state: &mut EngineState,
-    viewport_tex_id: egui::TextureId,
-    render_tex_size: [u32; 2],
-    stats: RendererStats,
-) -> ([u32; 2], bool) {
-    let mut desired_render_size = render_tex_size;
-    let mut clicked = false;
-
-    CentralPanel::no_frame().show(ui, |ui| {
-        let avail = ui.available_size();
-        let avail_w = avail.x.max(1.0);
-        let avail_h = avail.y.max(1.0);
-        let ppp = ui.ctx().pixels_per_point();
-        let scale = state.render_config.resolution_scale.clamp(0.5, 1.0);
-        desired_render_size = [
-            ((avail_w * ppp * scale).round() as u32).max(16),
-            ((avail_h * ppp * scale).round() as u32).max(16),
-        ];
-        state.viewport_aspect = (avail_w / avail_h).max(1e-3);
-
-        let tex_size = Vec2::new(
-            render_tex_size[0].max(1) as f32,
-            render_tex_size[1].max(1) as f32,
-        );
-        let img = Image::from_texture(SizedTexture::new(viewport_tex_id, tex_size))
-            .fit_to_exact_size(Vec2::new(avail_w, avail_h))
-            .sense(Sense::click());
-        let resp = ui.add(img);
-        if resp.clicked() {
-            clicked = true;
-        }
-        draw_play_mode_hud(ui.ctx(), resp.rect, state, stats);
-    });
-
-    if ui.input(|i| i.key_pressed(Key::Tab)) {
-        ui.ctx().memory_mut(|m| m.surrender_focus(Id::NULL));
-    }
-
-    (desired_render_size, clicked)
 }

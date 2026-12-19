@@ -57,6 +57,9 @@ fn node_icon_and_color(scene: &SceneGraph, id: EntityId, is_enabled: bool) -> (&
     if node.character.is_some() {
         return ("★", Color32::from_rgb(255, 215, 110));
     }
+    if node.camera.is_some() {
+        return ("◉", Color32::from_rgb(100, 225, 255));
+    }
     if node.light.is_some() {
         return ("☀", Color32::from_rgb(255, 200, 95));
     }
@@ -233,6 +236,7 @@ pub fn draw_hierarchy_panel(
                 ("Luz Pontual", SpawnPrimitiveKind::PointLight),
                 ("Luz de Área", SpawnPrimitiveKind::AreaLight),
                 ("Luz Direcional", SpawnPrimitiveKind::DirectionalLight),
+                ("Câmera", SpawnPrimitiveKind::Camera),
                 ("Emissor de Áudio", SpawnPrimitiveKind::AudioEmitter),
             ];
             for (label, kind) in items {
@@ -539,19 +543,23 @@ fn draw_tree_node(
             Color32::from_rgb(225, 232, 240)
         };
 
-        // Row acts as both DragSource (drag entity to Assets/Hierarchy) and DropTarget,
-        // using a single interactive widget with Sense::click_and_drag so clicks never get stolen!
-        let row_resp = ui
+        // Row acts as both DragSource (drag entity to Assets/Hierarchy) and DropTarget;
+        // both the colored icon and the label trigger selection cleanly.
+        let (icon_resp, row_resp) = ui
             .horizontal(|ui| {
-                ui.label(RichText::new(icon).color(icon_col).size(12.0));
-                ui.add(
+                let ir = ui.add(
+                    egui::Label::new(RichText::new(icon).color(icon_col).size(12.0))
+                        .sense(Sense::click()),
+                );
+                let br = ui.add(
                     egui::Button::selectable(is_selected, RichText::new(&name).color(name_col))
                         .sense(Sense::click_and_drag()),
-                )
+                );
+                (ir, br)
             })
             .inner;
 
-        if row_resp.clicked() {
+        if icon_resp.clicked() || row_resp.clicked() {
             ops.select = Some(id);
         }
         if row_resp.double_clicked() {
@@ -594,6 +602,7 @@ fn draw_tree_node(
                     ("Esfera", SpawnPrimitiveKind::Sphere),
                     ("Cápsula", SpawnPrimitiveKind::Capsule),
                     ("Luz Pontual", SpawnPrimitiveKind::PointLight),
+                    ("Câmera", SpawnPrimitiveKind::Camera),
                     ("Áudio", SpawnPrimitiveKind::AudioEmitter),
                 ] {
                     if ui.button(lbl).clicked() {

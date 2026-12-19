@@ -1,0 +1,51 @@
+{
+  "name": "USG Acheron — Deck de Engenharia",
+  "version": "0.1.0",
+  "default_preset": "DeadSpaceStation",
+  "default_scene": "assets/Scenes/usg_acheron_deck.scene.json",
+  "description": "Cena futurista industrial realista (estilo Dead Space) com assets CC0 Poly Haven, Khronos DamagedHelmet, câmara de bio-criogenia, reator de singularidade e janela para o espaço profundo.",
+  "render_config": {
+    "viewport_mode": "Raster",
+    "play_mode_use_pathtracer": true,
+    "play_window_width": 888,
+    "play_window_height": 500,
+    "integrator": "ReStirPT",
+    "max_bounces": 5,
+    "spp_per_frame": 1,
+    "resolution_scale": 1.0,
+    "restir_temporal": true,
+    "restir_spatial": true,
+    "restir_m_cap": 20,
+    "restir_spatial_taps": 5,
+    "restir_spatial_radius": 30.0,
+    "enable_denoiser": true,
+    "denoiser_mode": "Svgf",
+    "denoise_iterations": 4,
+    "progressive_accumulate": true,
+    "russian_roulette": true,
+    "firefly_clamp": 20.0,
+    "exposure": 0.95,
+    "tonemap": "AgX",
+    "sun_elevation_deg": 2.0,
+    "sun_azimuth_deg": 132.0,
+    "sun_intensity": 0.0,
+    "sky_intensity": 0.008,
+    "dof_aperture": 0.0,
+    "dof_focus_dist": 6.0
+  },
+  "editor_camera": {
+    "position": [
+      0.42,
+      2.2,
+      9.4
+    ],
+    "yaw": 0.025,
+    "pitch": -0.05235988,
+    "fov_y_rad": 0.87266463,
+    "move_speed": 6.0,
+    "orbit_distance": 12.0,
+    "sensitivity": 0.003,
+    "near": 0.05,
+    "far": 500.0
+  }
+}

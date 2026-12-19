@@ -19,6 +19,7 @@ pub enum CliScene {
     #[default]
     World1_1,
     Courtyard,
+    DeadSpace,
 }
 
 /// Parsed command-line options for `pathgame_engine`.
@@ -36,6 +37,7 @@ pub struct CliArgs {
     pub denoiser_mode: DenoiserMode,
     pub tonemap: ToneMapMode,
     pub export_example: Option<PathBuf>,
+    pub export_deadspace: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -53,6 +55,7 @@ impl Default for CliArgs {
             denoiser_mode: DenoiserMode::Svgf,
             tonemap: ToneMapMode::AgX,
             export_example: None,
+            export_deadspace: None,
         }
     }
 }
@@ -81,9 +84,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 out.scene = match v.to_ascii_lowercase().as_str() {
                     "world1-1" | "world1_1" | "1-1" | "mario" => CliScene::World1_1,
                     "courtyard" | "patio" | "showcase" => CliScene::Courtyard,
+                    "deadspace" | "acheron" | "scifi" | "sci-fi" => CliScene::DeadSpace,
                     other => {
                         return Err(format!(
-                            "Invalid --scene '{other}' (expected world1-1|courtyard)"
+                            "Invalid --scene '{other}' (expected world1-1|courtyard|deadspace)"
                         ));
                     }
                 };
@@ -106,12 +110,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 let v = next_val(i, "--integrator")?;
                 out.integrator = match v.to_ascii_lowercase().as_str() {
                     "restir-pt" | "restir_pt" => IntegratorMode::ReStirPT,
+                    "restir-pt-enhanced" | "restir_pt_enhanced" | "restir-enhanced" => IntegratorMode::ReStirPTEnhanced,
                     "restir-di" | "restir_di" => IntegratorMode::ReStirDI,
                     "pt-nee" | "pt_nee" | "nee" => IntegratorMode::PathTracingNEE,
                     "pt-pure" | "pt_pure" | "pure" => IntegratorMode::PurePathTracing,
                     other => {
                         return Err(format!(
-                            "Invalid --integrator '{other}' (expected restir-pt|restir-di|pt-nee|pt-pure)"
+                            "Invalid --integrator '{other}' (expected restir-pt|restir-pt-enhanced|restir-di|pt-nee|pt-pure)"
                         ));
                     }
                 };
@@ -175,13 +180,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                         out.denoiser = true;
                         out.denoiser_mode = DenoiserMode::OptixAi;
                     }
+                    "reblur" | "reblur-wgsl" => {
+                        out.denoiser = true;
+                        out.denoiser_mode = DenoiserMode::Reblur;
+                    }
                     "off" | "false" | "0" => {
                         out.denoiser = false;
                         out.denoiser_mode = DenoiserMode::Off;
                     }
                     other => {
                         return Err(format!(
-                            "Invalid --denoiser '{other}' (expected on|off|svgf|optix)"
+                            "Invalid --denoiser '{other}' (expected on|off|svgf|optix|reblur)"
                         ));
                     }
                 }
@@ -206,6 +215,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 out.export_example = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--export-deadspace" => {
+                let v = next_val(i, "--export-deadspace")?;
+                out.export_deadspace = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--help" | "-h" => {
                 return Err(help_text());
             }
@@ -223,16 +237,17 @@ pub fn help_text() -> String {
         "PathGame Engine — Pátio Prismático (ReSTIR-PT)",
         "Usage: pathgame_engine [OPTIONS]",
         "  --screenshot <path>        Render headless and save PNG without opening a window",
-        "  --scene <world1-1|courtyard> Built-in scene preset (default: world1-1)",
+        "  --scene <world1-1|courtyard|deadspace> Built-in scene preset (default: world1-1)",
         "  --mode <raster|pathtracer> Viewport pipeline mode for screenshot (default: pathtracer)",
-        "  --integrator <mode>        restir-pt | restir-di | pt-nee | pt-pure (default: restir-pt)",
+        "  --integrator <mode>        restir-pt | restir-pt-enhanced | restir-di | pt-nee | pt-pure (default: restir-pt)",
         "  --frames <N>               Number of accumulation frames (default: 16)",
         "  --width <W>                Render width in pixels (default: 1280)",
         "  --height <H>               Render height in pixels (default: 720)",
         "  --character <marco|aegis|lyra> Target character & framing (default: marco)",
-        "  --denoiser <mode>        on | off | svgf | optix (default: svgf)",
+        "  --denoiser <mode>          on | off | svgf | optix | reblur (default: svgf)",
         "  --tonemap <mode>           agx | aces | reinhard (default: agx)",
         "  --export-example <dir>     Exporta projeto de exemplo completo para <dir>",
+        "  --export-deadspace <dir>   Exporta cena sci-fi USG Acheron para <dir>",
     ]
     .join("\n")
 }

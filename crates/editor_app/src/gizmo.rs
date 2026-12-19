@@ -306,7 +306,7 @@ pub fn draw_gizmo_toolbar(
     state: &mut EngineState,
 ) {
     Area::new(Id::unique("scene_gizmo_toolbar"))
-        .fixed_pos(Pos2::new(viewport_rect.min.x + 12.0, viewport_rect.min.y + 38.0))
+        .fixed_pos(Pos2::new(viewport_rect.min.x + 12.0, viewport_rect.min.y + 10.0))
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 210))
@@ -982,6 +982,131 @@ fn draw_scale_handles(
             HOVER_COL,
         );
     }
+}
+
+/// Draws non-interactable 3D helper badges (Cameras, Lights, Audio Emitters) and camera frustum
+/// wireframes over the Editor viewport so users can see and click them via ray picking.
+pub fn draw_scene_helper_overlays(
+    ctx: &egui::Context,
+    viewport_rect: Rect,
+    cam: &CameraState,
+    state: &EngineState,
+) {
+    let vp = cam.view_proj_matrix();
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            Id::unique("scene_helper_overlays_layer"),
+        ))
+        .with_clip_rect(viewport_rect);
+
+    let mut ids: Vec<EntityId> = state.scene.nodes().keys().copied().collect();
+    ids.sort_unstable();
+
+    for eid in ids {
+        if !state.scene.is_effectively_enabled(eid) {
+            continue;
+        }
+        let Some(node) = state.scene.get(eid) else {
+            continue;
+        };
+        let is_sel = state.selected_entity == Some(eid);
+        let pos = node.world_matrix.w_axis.truncate();
+
+        if let Some(cc) = node.camera.as_ref() {
+            let fwd = cc
+                .look_target
+                .map(Vec3::from)
+                .map(|t| t - pos)
+                .filter(|d| d.length_squared() > 1e-6)
+                .map(|d| d.normalize())
+                .unwrap_or_else(|| {
+                    node.world_matrix
+                        .transform_vector3(Vec3::NEG_Z)
+                        .normalize_or(Vec3::NEG_Z)
+                });
+            let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+            let up = right.cross(fwd).normalize_or(Vec3::Y);
+            let depth = if is_sel { 2.2_f32 } else { 1.35_f32 };
+            let half_h = (cc.fov_y_deg.clamp(15.0, 120.0).to_radians() * 0.5).tan() * depth;
+            let half_w = half_h * cam.aspect.max(0.5);
+            let center_far = pos + fwd * depth;
+            let corners = [
+                center_far - right * half_w + up * half_h,
+                center_far + right * half_w + up * half_h,
+                center_far + right * half_w - up * half_h,
+                center_far - right * half_w - up * half_h,
+            ];
+            let wire_col = if is_sel {
+                Color32::from_rgb(255, 225, 95)
+            } else if cc.is_main {
+                Color32::from_rgba_unmultiplied(100, 225, 255, 210)
+            } else {
+                Color32::from_rgba_unmultiplied(150, 190, 220, 145)
+            };
+            let stroke = Stroke::new(if is_sel { 1.8 } else { 1.2 }, wire_col);
+            let p0 = project_world_point(pos, vp, viewport_rect);
+            let pc: [Option<Pos2>; 4] = [
+                project_world_point(corners[0], vp, viewport_rect),
+                project_world_point(corners[1], vp, viewport_rect),
+                project_world_point(corners[2], vp, viewport_rect),
+                project_world_point(corners[3], vp, viewport_rect),
+            ];
+            for i in 0..4 {
+                if let (Some(a), Some(b)) = (p0, pc[i]) {
+                    painter.line_segment([a, b], stroke);
+                }
+                if let (Some(a), Some(b)) = (pc[i], pc[(i + 1) % 4]) {
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+            if let Some(sp) = p0 {
+                draw_helper_badge(&painter, sp, "◉", "CAM", wire_col, is_sel);
+            }
+        } else if node.light.is_some() && node.mesh_renderer.is_none() {
+            if let Some(sp) = project_world_point(pos, vp, viewport_rect) {
+                let col = if is_sel {
+                    Color32::from_rgb(255, 235, 110)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 200, 95, 215)
+                };
+                draw_helper_badge(&painter, sp, "☀", "LUZ", col, is_sel);
+            }
+        } else if node.audio.is_some() && node.mesh_renderer.is_none() {
+            if let Some(sp) = project_world_point(pos, vp, viewport_rect) {
+                let col = if is_sel {
+                    Color32::from_rgb(160, 255, 145)
+                } else {
+                    Color32::from_rgba_unmultiplied(135, 225, 130, 210)
+                };
+                draw_helper_badge(&painter, sp, "♪", "SFX", col, is_sel);
+            }
+        }
+    }
+}
+
+fn draw_helper_badge(
+    painter: &egui::Painter,
+    pos: Pos2,
+    glyph: &str,
+    _tag: &str,
+    color: Color32,
+    selected: bool,
+) {
+    let radius = if selected { 13.0 } else { 11.0 };
+    painter.circle_filled(
+        pos,
+        radius,
+        Color32::from_rgba_unmultiplied(18, 22, 30, if selected { 225 } else { 175 }),
+    );
+    painter.circle_stroke(pos, radius, Stroke::new(if selected { 2.0 } else { 1.2 }, color));
+    painter.text(
+        pos,
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(if selected { 13.5 } else { 12.0 }),
+        color,
+    );
 }
 
 #[cfg(test)]

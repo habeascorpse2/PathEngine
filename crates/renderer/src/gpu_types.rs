@@ -118,13 +118,13 @@ pub struct DIReservoir {
     pub meta: [u32; 4],
 }
 
-/// 80-byte ReSTIR Path Tracing reservoir (Lin et al., SIGGRAPH 2022).
+/// ReSTIR Path Tracing reservoir with selected sample and RCV predecessor.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct PathReservoir {
     /// `xyz` = reconnection vertex position, `w` > 0 if valid RCV
     pub rc_pos_valid: [f32; 4],
-    /// `xyz` = reconnection vertex normal, `w` = distance from primary hit to RCV
+    /// `xyz` = reconnection vertex normal, `w` = distance from RCV to predecessor
     pub rc_norm_dist: [f32; 4],
     /// `xyz` = suffix radiance gathered at RCV, `w` = `abs(dot(rc_norm, dir_to_primary))`
     pub rc_radiance_cos: [f32; 4],
@@ -132,7 +132,24 @@ pub struct PathReservoir {
     pub prefix_rad_target: [f32; 4],
     /// `(weight_sum, m_count_f32, rc_roughness, W)`
     pub meta: [f32; 4],
+    /// `(seed, forward footprint, inverse footprint, origin pixel + 1)`.
+    /// The seed drives replay/duplication tracking; the encoded origin tracks
+    /// the source surface through reciprocal spatial reuse (zero means unset).
+    pub sample_identity: [u32; 4],
+    /// Vector-valued resampling contribution sum used to reduce chroma noise.
+    pub vector_weighted_sum: [f32; 4],
+    /// Reconnection vertex depth.
+    pub rc_depth: [u32; 4],
+    /// Sampled outgoing direction at the RCV, used to recompute inverse footprints.
+    pub rc_suffix_dir: [f32; 4],
+    /// RCV shading normal.
+    pub rc_shad_tangent: [f32; 4],
+    /// RCV tangent.
+    pub rc_tangent: [f32; 4],
+    /// RCV material id, front-face bit, and packed UV coordinates.
+    pub rc_material: [u32; 4],
 }
+
 
 /// Per-frame uniform buffer shared across all compute passes.
 #[repr(C)]
@@ -184,6 +201,14 @@ pub struct RasterSelectionUniform {
     pub _pad: u32,
 }
 
+/// 16-byte uniform buffer specifying the active pairing map index for ReSTIR-PT Enhanced.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct RestirPairParams {
+    pub map_id: u32,
+    pub _pad: [u32; 3],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,7 +239,7 @@ mod tests {
         assert_eq!(size_of::<DIReservoir>(), 64);
         assert_eq!(size_of::<DIReservoir>() % 16, 0);
 
-        assert_eq!(size_of::<PathReservoir>(), 80);
+        assert_eq!(size_of::<PathReservoir>(), 192);
         assert_eq!(size_of::<PathReservoir>() % 16, 0);
 
         assert_eq!(size_of::<FrameUniforms>() % 16, 0);
@@ -223,6 +248,9 @@ mod tests {
 
         assert_eq!(size_of::<RasterSelectionUniform>(), 16);
         assert_eq!(size_of::<RasterSelectionUniform>() % 16, 0);
+
+        assert_eq!(size_of::<RestirPairParams>(), 16);
+        assert_eq!(size_of::<RestirPairParams>() % 16, 0);
 
         assert!(align_of::<FrameUniforms>() >= 4);
     }

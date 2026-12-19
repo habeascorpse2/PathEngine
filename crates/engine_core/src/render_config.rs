@@ -29,6 +29,7 @@ impl ViewportRenderMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IntegratorMode {
     ReStirPT,
+    ReStirPTEnhanced,
     ReStirDI,
     PathTracingNEE,
     PurePathTracing,
@@ -39,6 +40,7 @@ impl IntegratorMode {
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::ReStirPT => "ReSTIR PT",
+            Self::ReStirPTEnhanced => "ReSTIR PT Enhanced",
             Self::ReStirDI => "ReSTIR DI",
             Self::PathTracingNEE => "Path Tracing + NEE",
             Self::PurePathTracing => "Pure Path Tracing (MIS)",
@@ -49,6 +51,7 @@ impl IntegratorMode {
     pub fn all() -> &'static [IntegratorMode] {
         &[
             Self::ReStirPT,
+            Self::ReStirPTEnhanced,
             Self::ReStirDI,
             Self::PathTracingNEE,
             Self::PurePathTracing,
@@ -63,6 +66,7 @@ pub enum DenoiserMode {
     #[default]
     Svgf,
     OptixAi,
+    Reblur,
 }
 
 impl DenoiserMode {
@@ -72,12 +76,13 @@ impl DenoiserMode {
             Self::Off => "Desligado",
             Self::Svgf => "NRD ReLAX / SVGF",
             Self::OptixAi => "NVIDIA OptiX AI",
+            Self::Reblur => "REBLUR-inspired (WGSL)",
         }
     }
 
     /// Slice of all available denoiser modes in display order.
     pub fn all() -> &'static [DenoiserMode] {
-        &[Self::Off, Self::Svgf, Self::OptixAi]
+        &[Self::Off, Self::Svgf, Self::OptixAi, Self::Reblur]
     }
 }
 
@@ -240,8 +245,8 @@ mod tests {
         assert!(cfg.enable_denoiser);
         assert_eq!(cfg.effective_denoiser(), DenoiserMode::Svgf);
 
-        assert_eq!(IntegratorMode::all().len(), 4);
-        assert_eq!(DenoiserMode::all().len(), 3);
+        assert_eq!(IntegratorMode::all().len(), 5);
+        assert_eq!(DenoiserMode::all().len(), 4);
         assert_eq!(ToneMapMode::all().len(), 3);
         for mode in IntegratorMode::all() {
             assert!(!mode.display_name().is_empty());

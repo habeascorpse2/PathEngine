@@ -5,6 +5,7 @@ use engine_core::TextureData;
 use crate::gpu_types::GpuTexRect;
 
 pub const ATLAS_SIZE: u32 = 2048;
+const MAX_ATLAS_SIZE: u32 = 4096;
 const PADDING: u32 = 2;
 
 /// Packed CPU texture atlas ready for GPU upload.
@@ -17,8 +18,8 @@ pub struct TextureAtlas {
 }
 
 impl TextureAtlas {
-    /// Shelf-packs `textures` into a `2048x2048` `Rgba8Unorm` atlas with 2px clamped
-    /// gutter padding to prevent bilinear filtering bleed.
+    /// Shelf-packs `textures` into a `2048x2048` (or adaptive `4096x4096`) `Rgba8Unorm` atlas
+    /// with 2px clamped gutter padding to prevent bilinear filtering bleed.
     ///
     /// Falls back to a `1x1` white pixel if `textures` is empty.
     pub fn build(textures: &[TextureData]) -> Self {
@@ -33,21 +34,24 @@ impl TextureAtlas {
             };
         }
 
-        // Try packing at native resolution (clamping individual textures > 1024 if needed),
-        // falling back to 0.5x scale steps if the atlas fills up.
+        // First try native resolution inside 2048x2048 for small/medium scenes.
+        if let Some(atlas) = try_pack(textures, ATLAS_SIZE, 0) {
+            return atlas;
+        }
+        // Expand to 4096x4096 native before downscaling so rich PBR scenes stay razor sharp.
         for shift in 0..=4 {
-            if let Some(atlas) = try_pack(textures, shift) {
+            if let Some(atlas) = try_pack(textures, MAX_ATLAS_SIZE, shift) {
                 return atlas;
             }
         }
 
         // Ultra-safe fallback: pack tiny 32x32 thumbnails so we never fail.
-        try_pack_thumbnails(textures, 32)
+        try_pack_thumbnails(textures, ATLAS_SIZE, 32)
     }
 }
 
-fn try_pack(textures: &[TextureData], downscale_shift: u32) -> Option<TextureAtlas> {
-    let mut pixels = vec![0_u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
+fn try_pack(textures: &[TextureData], atlas_size: u32, downscale_shift: u32) -> Option<TextureAtlas> {
+    let mut pixels = vec![0_u8; (atlas_size * atlas_size * 4) as usize];
     let mut rects = Vec::with_capacity(textures.len());
 
     let mut cursor_x = 0_u32;
@@ -57,7 +61,7 @@ fn try_pack(textures: &[TextureData], downscale_shift: u32) -> Option<TextureAtl
     for tex in textures {
         let src_w = tex.width.max(1);
         let src_h = tex.height.max(1);
-        let max_dim = (ATLAS_SIZE - 2 * PADDING).min(1024) >> downscale_shift;
+        let max_dim = (atlas_size - 2 * PADDING).min(1024) >> downscale_shift;
         let max_dim = max_dim.max(8);
 
         let mut dst_w = (src_w >> downscale_shift).max(1);
@@ -71,26 +75,26 @@ fn try_pack(textures: &[TextureData], downscale_shift: u32) -> Option<TextureAtl
         let slot_w = dst_w + PADDING * 2;
         let slot_h = dst_h + PADDING * 2;
 
-        if cursor_x + slot_w > ATLAS_SIZE {
+        if cursor_x + slot_w > atlas_size {
             cursor_x = 0;
             cursor_y += shelf_h;
             shelf_h = 0;
         }
-        if cursor_y + slot_h > ATLAS_SIZE {
+        if cursor_y + slot_h > atlas_size {
             return None;
         }
 
         blit_with_padding(
             tex,
             &mut pixels,
-            ATLAS_SIZE,
+            atlas_size,
             cursor_x,
             cursor_y,
             dst_w,
             dst_h,
         );
 
-        let inv = 1.0 / ATLAS_SIZE as f32;
+        let inv = 1.0 / atlas_size as f32;
         rects.push(GpuTexRect {
             uv_rect: [
                 (cursor_x + PADDING) as f32 * inv,
@@ -105,27 +109,27 @@ fn try_pack(textures: &[TextureData], downscale_shift: u32) -> Option<TextureAtl
     }
 
     Some(TextureAtlas {
-        width: ATLAS_SIZE,
-        height: ATLAS_SIZE,
+        width: atlas_size,
+        height: atlas_size,
         rgba8: pixels,
         rects,
     })
 }
 
-fn try_pack_thumbnails(textures: &[TextureData], thumb_size: u32) -> TextureAtlas {
-    let mut pixels = vec![0_u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
+fn try_pack_thumbnails(textures: &[TextureData], atlas_size: u32, thumb_size: u32) -> TextureAtlas {
+    let mut pixels = vec![0_u8; (atlas_size * atlas_size * 4) as usize];
     let mut rects = Vec::with_capacity(textures.len());
     let slot = thumb_size + PADDING * 2;
-    let cols = (ATLAS_SIZE / slot).max(1);
+    let cols = (atlas_size / slot).max(1);
 
     for (i, tex) in textures.iter().enumerate() {
         let col = (i as u32) % cols;
-        let row = ((i as u32) / cols).min((ATLAS_SIZE / slot).saturating_sub(1));
+        let row = ((i as u32) / cols).min((atlas_size / slot).saturating_sub(1));
         let sx = col * slot;
         let sy = row * slot;
-        blit_with_padding(tex, &mut pixels, ATLAS_SIZE, sx, sy, thumb_size, thumb_size);
+        blit_with_padding(tex, &mut pixels, atlas_size, sx, sy, thumb_size, thumb_size);
 
-        let inv = 1.0 / ATLAS_SIZE as f32;
+        let inv = 1.0 / atlas_size as f32;
         rects.push(GpuTexRect {
             uv_rect: [
                 (sx + PADDING) as f32 * inv,
@@ -137,8 +141,8 @@ fn try_pack_thumbnails(textures: &[TextureData], thumb_size: u32) -> TextureAtla
     }
 
     TextureAtlas {
-        width: ATLAS_SIZE,
-        height: ATLAS_SIZE,
+        width: atlas_size,
+        height: atlas_size,
         rgba8: pixels,
         rects,
     }

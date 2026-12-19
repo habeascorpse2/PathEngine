@@ -2,7 +2,10 @@
 
 use std::process::ExitCode;
 
-use editor_app::app::{export_example_project, run_headless_screenshot, run_studio_app};
+use editor_app::app::{
+    export_deadspace_example_project, export_example_project, run_headless_screenshot,
+    run_studio_app,
+};
 use editor_app::cli::parse_cli_args;
 
 fn main() -> ExitCode {
@@ -23,6 +26,8 @@ fn main() -> ExitCode {
 
     let result = if let Some(ref example_dir) = args.export_example {
         export_example_project(example_dir)
+    } else if let Some(ref ds_dir) = args.export_deadspace {
+        export_deadspace_example_project(ds_dir)
     } else if args.screenshot.is_some() {
         run_headless_screenshot(&args)
     } else {

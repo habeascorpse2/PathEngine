@@ -837,6 +837,18 @@ pub fn build_showcase_scene(console: &mut ConsoleLog) -> ShowcaseInfo {
         });
     }
 
+    // Main Script-Driven Third-Person Camera Object
+    let cam_id = scene.create_node("Camera_Principal", None);
+    if let Some(n) = scene.get_mut(cam_id) {
+        n.local_transform = Transform::from_position(Vec3::new(-1.0, 2.7, 7.0));
+        n.camera = Some(scene::CameraComp::default());
+        n.script = Some(ScriptComp {
+            name: "third_person_camera".to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/third_person_camera.rhai").to_string(),
+            enabled: true,
+        });
+    }
+
     // -------------------------------------------------------------------------
     // 10. Ambient Courtyard Audio
     // -------------------------------------------------------------------------

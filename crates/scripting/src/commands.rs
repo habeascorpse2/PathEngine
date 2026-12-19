@@ -1,7 +1,7 @@
 //! Deferred script command queue and scene application helpers.
 
 use engine_core::{DisneyMaterial, EntityId};
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use scene::SceneGraph;
 
 use crate::console::ConsoleLog;
@@ -28,6 +28,14 @@ pub enum ScriptCommand {
     SetScale {
         entity: EntityId,
         scale: Vec3,
+    },
+    SetLookAt {
+        entity: EntityId,
+        target: Vec3,
+    },
+    SetCameraFov {
+        entity: EntityId,
+        fov_deg: f32,
     },
     SetEnabled {
         entity: EntityId,
@@ -189,6 +197,33 @@ pub fn apply_scene_commands(
             ScriptCommand::SetScale { entity, scale } => {
                 if let Some(node) = scene.get_mut(*entity) {
                     node.local_transform.scale = *scale;
+                }
+            }
+            ScriptCommand::SetLookAt { entity, target } => {
+                if let Some(node) = scene.get_mut(*entity) {
+                    let pos = node.local_transform.position;
+                    let fwd = *target - pos;
+                    if fwd.length_squared() > 1e-6 {
+                        let fwd_n = fwd.normalize();
+                        let up_ref = if fwd_n.y.abs() > 0.98 {
+                            Vec3::Z
+                        } else {
+                            Vec3::Y
+                        };
+                        let x_axis = fwd_n.cross(up_ref).normalize_or(Vec3::X);
+                        let y_axis = x_axis.cross(fwd_n).normalize_or(Vec3::Y);
+                        let z_axis = -fwd_n;
+                        node.local_transform.rotation =
+                            Quat::from_mat3(&Mat3::from_cols(x_axis, y_axis, z_axis)).normalize();
+                    }
+                    if let Some(cam) = node.camera.as_mut() {
+                        cam.look_target = Some(target.to_array());
+                    }
+                }
+            }
+            ScriptCommand::SetCameraFov { entity, fov_deg } => {
+                if let Some(cam) = scene.get_mut(*entity).and_then(|n| n.camera.as_mut()) {
+                    cam.fov_y_deg = fov_deg.clamp(15.0, 120.0);
                 }
             }
             ScriptCommand::SetEnabled { entity, enabled } => {

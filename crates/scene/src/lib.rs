@@ -7,8 +7,8 @@ pub mod primitives;
 pub mod serialization;
 
 pub use components::{
-    AnimatorComp, AudioComp, BodyKind, CharacterComp, ColliderShape, FurComp, MeshRendererComp,
-    PhysicsComp, ScriptComp,
+    AnimatorComp, AudioComp, BodyKind, CameraComp, CharacterComp, ColliderShape, FurComp,
+    MeshRendererComp, PhysicsComp, ScriptComp,
 };
 pub use engine_core;
 pub use graph::{SceneGraph, SceneNode};

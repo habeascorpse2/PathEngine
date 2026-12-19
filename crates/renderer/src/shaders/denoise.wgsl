@@ -335,3 +335,59 @@ fn denoise_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(hdr_out, px, vec4<f32>(finite_rgb(filtered), out_var));
     }
 }
+
+// Clean-room REBLUR-inspired recurrent blur pass. Inputs are temporally accumulated,
+// albedo-demodulated radiance; this pass performs edge-aware spatial blur and restores albedo.
+@compute @workgroup_size(8, 8, 1)
+fn reblur_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u.dims_frame.x;
+    let h = u.dims_frame.y;
+    if (gid.x >= w || gid.y >= h) { return; }
+
+    let px = vec2<i32>(gid.xy);
+    let center = textureLoad(accum_prev, px, 0);
+    let pd0 = textureLoad(gb_pos_depth, px, 0);
+    if (pd0.w < 0.0) {
+        textureStore(hdr_out, px, vec4<f32>(finite_rgb(center.rgb), 1.0));
+        return;
+    }
+
+    let nr0 = textureLoad(gb_norm_rough, px, 0);
+    let max_coord = vec2<i32>(i32(w) - 1, i32(h) - 1);
+    let spatial_scale = max(i32(atrous.step_size), 1);
+    let kernel = array<f32, 3>(0.25, 0.5, 0.25);
+    let lum0 = lum_d(center.rgb);
+    let sigma = sqrt(max(center.a, 0.0));
+    let phi_l = max(0.04, 2.5 * sigma + 0.03);
+    let phi_z = max(0.002, pd0.w * 0.02);
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let q = px + vec2<i32>(x, y) * spatial_scale;
+            if (q.x < 0 || q.x > max_coord.x || q.y < 0 || q.y > max_coord.y) { continue; }
+            let pd = textureLoad(gb_pos_depth, q, 0);
+            if (pd.w < 0.0) { continue; }
+            let nr = textureLoad(gb_norm_rough, q, 0);
+            let sample_value = textureLoad(accum_prev, q, 0);
+            let normal_w = pow(max(dot(nr0.xyz, nr.xyz), 0.0), 48.0);
+            let plane = abs(dot(nr0.xyz, pd.xyz - pd0.xyz));
+            let depth_w = exp(-plane / phi_z);
+            let rough_w = exp(-abs(nr0.w - nr.w) * 4.0);
+            let lum_w = exp(-abs(lum0 - lum_d(sample_value.rgb)) / phi_l);
+            let kw = kernel[x + 1] * kernel[y + 1];
+            let weight = kw * normal_w * depth_w * rough_w * lum_w;
+            sum += finite_rgb(sample_value.rgb) * weight;
+            weight_sum += weight;
+        }
+    }
+    let demod = select(finite_rgb(center.rgb), sum / max(weight_sum, 1e-6), weight_sum > 1e-6);
+    let is_final = (atrous.iter_idx + 1u) >= u.pt_flags.w;
+    if (is_final) {
+        let albedo = safe_demod_albedo(textureLoad(gb_albedo_metal, px, 0));
+        textureStore(hdr_out, px, vec4<f32>(finite_rgb(demod * albedo), 1.0));
+    } else {
+        textureStore(hdr_out, px, vec4<f32>(finite_rgb(demod), center.a));
+    }
+}

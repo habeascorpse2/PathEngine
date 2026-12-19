@@ -9,16 +9,16 @@ use animation::{
 };
 use audio::{AudioEngine, ListenerState};
 use engine_core::{
-    CameraState, DisneyMaterial, EntityId, InputState, KeyCode, LightData, LightKind, MeshId,
-    RenderConfig, Transform, ViewportRenderMode,
+    Aabb, CameraState, DisneyMaterial, EntityId, InputState, KeyCode, LightData, LightKind, MeshId,
+    Ray, RenderConfig, Transform, ViewportRenderMode,
 };
 use glam::{Quat, Vec3};
 use gltf_loader::{import_fbx_into_scene, import_gltf_into_scene};
 use physics::PhysicsWorld;
 use scene::{
     create_capsule, create_cube, create_plane, create_uv_sphere, instantiate_prefab,
-    load_prefab_json, load_scene_json, save_prefab_json, save_scene_json, AudioComp, BodyKind,
-    ColliderShape, MeshRendererComp, PhysicsComp, SceneGraph,
+    load_prefab_json, load_scene_json, save_prefab_json, save_scene_json, save_scene_json_compact,
+    AudioComp, BodyKind, CameraComp, ColliderShape, MeshRendererComp, PhysicsComp, SceneGraph,
 };
 use serde::{Deserialize, Serialize};
 use scripting::{ConsoleLog, ScriptCommand, ScriptFrameContext, ScriptRuntime};
@@ -40,6 +40,10 @@ pub struct ProjectManifest {
     pub default_scene: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub render_config: Option<RenderConfig>,
+    #[serde(default)]
+    pub editor_camera: Option<EditorCamera>,
 }
 
 /// Built-in playable scene presets selectable from the Studio Top Bar.
@@ -49,6 +53,7 @@ pub enum ScenePreset {
     Empty,
     World1_1,
     PrismaticCourtyard,
+    DeadSpaceStation,
 }
 
 impl ScenePreset {
@@ -57,6 +62,30 @@ impl ScenePreset {
             Self::Empty => "Cena em Branco",
             Self::World1_1 => "Fase 1-1 (3D World)",
             Self::PrismaticCourtyard => "Pátio Prismático",
+            Self::DeadSpaceStation => "USG Acheron (Dead Space)",
+        }
+    }
+
+    /// Applies recommended path-tracer lighting/exposure defaults for this preset.
+    pub fn recommended_render_lighting(&self, cfg: &mut RenderConfig) {
+        match self {
+            Self::DeadSpaceStation => {
+                cfg.sun_intensity = 0.0;
+                cfg.sky_intensity = 0.008;
+                cfg.sun_elevation_deg = 2.0;
+                cfg.exposure = 0.95;
+                cfg.max_bounces = 5;
+                cfg.firefly_clamp = 20.0;
+                cfg.tonemap = engine_core::ToneMapMode::AgX;
+            }
+            Self::Empty | Self::World1_1 | Self::PrismaticCourtyard => {
+                cfg.sun_intensity = 6.0;
+                cfg.sky_intensity = 1.0;
+                cfg.sun_elevation_deg = 42.0;
+                cfg.exposure = 1.0;
+                cfg.max_bounces = 4;
+                cfg.firefly_clamp = 15.0;
+            }
         }
     }
 }
@@ -72,6 +101,7 @@ pub enum SpawnPrimitiveKind {
     AreaLight,
     DirectionalLight,
     AudioEmitter,
+    Camera,
     Empty,
 }
 
@@ -120,6 +150,8 @@ pub struct EngineState {
     pub pending_screenshot_path: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
     pub project_name: Option<String>,
+    pub active_scene_path: Option<PathBuf>,
+    pub camera_culled_entities: HashSet<EntityId>,
 
     saved_editor_snapshot: Option<String>,
     saved_platformer_backup: Option<PlatformerState>,
@@ -192,6 +224,8 @@ impl EngineState {
             pending_screenshot_path: None,
             project_dir: None,
             project_name: None,
+            active_scene_path: None,
+            camera_culled_entities: HashSet::new(),
             saved_editor_snapshot: None,
             saved_platformer_backup: Some(platformer),
             editor_viewport_mode_backup: ViewportRenderMode::Raster,
@@ -267,6 +301,8 @@ impl EngineState {
             pending_screenshot_path: None,
             project_dir: None,
             project_name: None,
+            active_scene_path: None,
+            camera_culled_entities: HashSet::new(),
             saved_editor_snapshot: None,
             saved_platformer_backup: None,
             editor_viewport_mode_backup: ViewportRenderMode::Raster,
@@ -320,30 +356,43 @@ impl EngineState {
         self.project_dir = Some(canon.clone());
         self.project_name = Some(proj_name.clone());
 
-        let preset = manifest
+        let preset_name = manifest
             .as_ref()
             .and_then(|m| m.default_preset.as_deref())
             .map(|s| s.to_ascii_lowercase());
+        let parsed_preset = match preset_name.as_deref() {
+            Some("world1_1") | Some("world1-1") => Some(ScenePreset::World1_1),
+            Some("prismaticcourtyard") | Some("courtyard") => Some(ScenePreset::PrismaticCourtyard),
+            Some("deadspacestation") | Some("deadspace") | Some("acheron") => {
+                Some(ScenePreset::DeadSpaceStation)
+            }
+            _ => None,
+        };
 
-        match preset.as_deref() {
-            Some("world1_1") | Some("world1-1") => {
-                self.load_preset(ScenePreset::World1_1);
+        let default_scene = manifest
+            .as_ref()
+            .and_then(|m| m.default_scene.as_ref())
+            .map(|rel| canon.join(rel))
+            .filter(|p| p.is_file());
+
+        if let Some(scene_path) = default_scene {
+            self.load_scene_file(&scene_path)?;
+            self.active_scene_path = Some(scene_path);
+            if let Some(p) = parsed_preset {
+                self.scene_preset = p;
             }
-            Some("prismaticcourtyard") | Some("courtyard") => {
-                self.load_preset(ScenePreset::PrismaticCourtyard);
-            }
-            _ => {
-                let default_scene = manifest
-                    .as_ref()
-                    .and_then(|m| m.default_scene.as_ref())
-                    .map(|rel| canon.join(rel))
-                    .filter(|p| p.is_file());
-                if let Some(scene_path) = default_scene {
-                    self.load_scene_file(&scene_path)?;
-                } else {
-                    self.load_preset(ScenePreset::Empty);
-                }
-            }
+        } else if let Some(preset) = parsed_preset {
+            self.load_preset(preset);
+        } else {
+            self.load_preset(ScenePreset::Empty);
+        }
+
+        if let Some(rc) = manifest.as_ref().and_then(|m| m.render_config.clone()) {
+            self.render_config = rc;
+            self.render_config.viewport_mode = ViewportRenderMode::Raster;
+        }
+        if let Some(ec) = manifest.as_ref().and_then(|m| m.editor_camera.clone()) {
+            self.editor_camera = ec;
         }
 
         let msg = format!("Projeto '{proj_name}' aberto em '{}'.", canon.display());
@@ -370,6 +419,8 @@ impl EngineState {
             default_preset: None,
             default_scene: None,
             description: Some("Projeto criado no PathGame Studio".to_string()),
+            render_config: None,
+            editor_camera: None,
         };
         let json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
@@ -379,11 +430,130 @@ impl EngineState {
         self.open_project_dir(dir)
     }
 
+    /// Initializes `dir` as a project folder while keeping the current in-memory scene intact,
+    /// then saves the scene and `project.json` immediately.
+    pub fn initialize_project_in_dir_keeping_scene(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Falha ao criar pasta '{}': {e}", dir.display()))?;
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let assets_dir = canon.join("assets");
+        crate::asset_manager::ensure_project_folders_in(&assets_dir);
+        crate::material_editor::ensure_starter_materials_in(&assets_dir.join("Materials"));
+        crate::asset_manager::set_active_project_dir(Some(canon.clone()));
+
+        let name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("MeuProjeto")
+            .to_string();
+        self.project_dir = Some(canon);
+        self.project_name = Some(name);
+        self.active_scene_path = None;
+        self.save_project()
+    }
+
+    /// Saves the active scene (compact JSON with all entities, transforms, materials, meshes,
+    /// embedded scripts, cameras, lights, animations, and fur) and updates `project.json`.
+    pub fn save_project(&mut self) -> Result<PathBuf, String> {
+        if self.play_mode {
+            return Err("Pare o Modo Play antes de salvar o projeto.".to_string());
+        }
+        let Some(proj_dir) = self.project_dir.clone() else {
+            return Err("Nenhum projeto aberto.".to_string());
+        };
+        let assets_dir = proj_dir.join("assets");
+        crate::asset_manager::ensure_project_folders_in(&assets_dir);
+
+        let scenes_dir = assets_dir.join("Scenes");
+        std::fs::create_dir_all(&scenes_dir)
+            .map_err(|e| format!("Falha ao criar '{}': {e}", scenes_dir.display()))?;
+
+        let scene_path = self
+            .active_scene_path
+            .clone()
+            .filter(|p| p.starts_with(&proj_dir))
+            .unwrap_or_else(|| {
+                let slug = match self.scene_preset {
+                    ScenePreset::World1_1 => "colina_do_sino_1_1.scene.json",
+                    ScenePreset::PrismaticCourtyard => "patio_prismatico.scene.json",
+                    ScenePreset::DeadSpaceStation => "usg_acheron_deck.scene.json",
+                    ScenePreset::Empty => "cena_principal.scene.json",
+                };
+                scenes_dir.join(slug)
+            });
+
+        save_scene_json_compact(&self.scene, &scene_path)?;
+        self.active_scene_path = Some(scene_path.clone());
+
+        let rel_scene = scene_path
+            .strip_prefix(&proj_dir)
+            .unwrap_or(&scene_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let manifest_path = proj_dir.join("project.json");
+        let existing_manifest: Option<ProjectManifest> = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let proj_name = self
+            .project_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| existing_manifest.as_ref().map(|m| m.name.clone()))
+            .unwrap_or_else(|| {
+                proj_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Projeto")
+                    .to_string()
+            });
+
+        let preset_str = match self.scene_preset {
+            ScenePreset::World1_1 => Some("World1_1".to_string()),
+            ScenePreset::PrismaticCourtyard => Some("PrismaticCourtyard".to_string()),
+            ScenePreset::DeadSpaceStation => Some("DeadSpaceStation".to_string()),
+            ScenePreset::Empty => None,
+        };
+
+        let mut saved_rc = self.render_config.clone();
+        saved_rc.viewport_mode = ViewportRenderMode::Raster;
+
+        let manifest = ProjectManifest {
+            name: proj_name,
+            version: existing_manifest
+                .as_ref()
+                .map(|m| m.version.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "0.1.0".to_string()),
+            default_preset: preset_str,
+            default_scene: Some(rel_scene),
+            description: existing_manifest
+                .and_then(|m| m.description)
+                .or_else(|| Some("Projeto salvo no PathGame Studio".to_string())),
+            render_config: Some(saved_rc),
+            editor_camera: Some(self.editor_camera.clone()),
+        };
+
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
+        std::fs::write(&manifest_path, json)
+            .map_err(|e| format!("Falha ao salvar project.json: {e}"))?;
+
+        self.console.info(
+            "Projeto",
+            format!("Projeto salvo em '{}'.", scene_path.display()),
+        );
+        Ok(scene_path)
+    }
+
     /// Closes the current project and returns the editor to a blank empty state.
     pub fn close_project(&mut self) {
         crate::asset_manager::set_active_project_dir(None);
         self.project_dir = None;
         self.project_name = None;
+        self.active_scene_path = None;
+        self.camera_culled_entities.clear();
         self.load_preset(ScenePreset::Empty);
         self.console
             .info("Projeto", "Projeto fechado; editor em branco.");
@@ -497,6 +667,295 @@ impl EngineState {
         self.third_person_camera = cam;
     }
 
+    /// Returns the main effectively enabled camera entity, preferring `is_main == true`.
+    pub fn main_camera_entity(&self) -> Option<EntityId> {
+        let mut ids: Vec<EntityId> = self.scene.nodes().keys().copied().collect();
+        ids.sort_unstable();
+        let mut fallback = None;
+        for id in ids {
+            if !self.scene.is_effectively_enabled(id) {
+                continue;
+            }
+            if let Some(cam) = self.scene.get(id).and_then(|n| n.camera.as_ref()) {
+                if cam.is_main {
+                    return Some(id);
+                }
+                if fallback.is_none() {
+                    fallback = Some(id);
+                }
+            }
+        }
+        fallback
+    }
+
+    /// Marks `target` as the sole main camera across all camera nodes.
+    pub fn set_main_camera(&mut self, target: EntityId) {
+        let ids: Vec<EntityId> = self.scene.nodes().keys().copied().collect();
+        for id in ids {
+            if let Some(cam) = self.scene.get_mut(id).and_then(|n| n.camera.as_mut()) {
+                cam.is_main = id == target;
+            }
+        }
+    }
+
+    /// Returns horizontal `(forward_xz, right_xz)` movement basis from the active play camera.
+    pub fn play_camera_movement_basis(&self) -> (Vec3, Vec3) {
+        if let Some(cam_id) = self.main_camera_entity() {
+            if let Some(node) = self.scene.get(cam_id) {
+                let pos = node.world_matrix.w_axis.truncate();
+                let fwd = node
+                    .camera
+                    .as_ref()
+                    .and_then(|c| c.look_target)
+                    .map(Vec3::from)
+                    .map(|t| t - pos)
+                    .filter(|d| d.length_squared() > 1e-6)
+                    .unwrap_or_else(|| node.world_matrix.transform_vector3(Vec3::NEG_Z));
+                let fwd_xz = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
+                let right_xz = fwd_xz.cross(Vec3::Y).normalize_or(Vec3::X);
+                return (fwd_xz, right_xz);
+            }
+        }
+        self.third_person_camera.movement_basis()
+    }
+
+    /// Hides meshes close to the Play camera lens or blocking the sightline to the active character.
+    pub fn update_camera_occlusion_culling(&mut self) {
+        if !self.play_mode {
+            self.camera_culled_entities.clear();
+            return;
+        }
+        let Some(cam_id) = self.main_camera_entity() else {
+            self.camera_culled_entities.clear();
+            return;
+        };
+        let Some(cam_comp) = self
+            .scene
+            .get(cam_id)
+            .and_then(|n| n.camera.as_ref())
+            .cloned()
+        else {
+            self.camera_culled_entities.clear();
+            return;
+        };
+        if !cam_comp.occluder_culling {
+            self.camera_culled_entities.clear();
+            return;
+        }
+
+        let mut excluded: HashSet<EntityId> = HashSet::new();
+        let has_active_char = self.scene.get(self.active_character).is_some();
+        if has_active_char {
+            excluded.insert(self.active_character);
+            for desc in self.scene.descendants(self.active_character) {
+                excluded.insert(desc);
+            }
+            let extra_fur: Vec<EntityId> = excluded
+                .iter()
+                .filter_map(|&id| {
+                    self.scene
+                        .get(id)
+                        .and_then(|n| n.fur.as_ref())
+                        .and_then(|f| f.fur_child_entity)
+                })
+                .collect();
+            excluded.extend(extra_fur);
+        }
+
+        let cam_state = self.current_camera_state();
+        let cam_pos = cam_state.position;
+        let cam_fwd = cam_state.forward();
+        let cam_right = cam_state.right();
+        let cam_up = cam_state.up_vec();
+
+        let (player_foot_pos, player_focus) = if has_active_char {
+            let foot = self.character_foot_pivot(self.active_character);
+            (foot, foot + Vec3::Y * 1.15)
+        } else {
+            (cam_state.target - Vec3::Y * 1.15, cam_state.target)
+        };
+        let ground_y_cutoff = player_foot_pos.y + 0.18;
+
+        let sight_vec = player_focus - cam_pos;
+        let seg_len = sight_vec.length();
+        let sight_dir = if seg_len > 1e-4 {
+            sight_vec / seg_len
+        } else {
+            cam_fwd
+        };
+        let max_sight_t = (seg_len - 0.45).max(0.0);
+        let r_off = cam_comp.sightline_cull_radius * 0.6;
+        let sight_rays = [
+            Ray::new(cam_pos, sight_dir),
+            Ray::new(cam_pos + cam_right * r_off, sight_dir),
+            Ray::new(cam_pos - cam_right * r_off, sight_dir),
+            Ray::new(cam_pos + cam_up * r_off, sight_dir),
+            Ray::new(cam_pos - cam_up * r_off, sight_dir),
+        ];
+
+        let mut next_culled = HashSet::new();
+        for (&eid, node) in self.scene.nodes() {
+            if excluded.contains(&eid) || !self.scene.is_effectively_enabled(eid) {
+                continue;
+            }
+            let Some(mr) = node.mesh_renderer else {
+                continue;
+            };
+            let mesh_id = mr.dynamic_mesh.unwrap_or(mr.mesh_id);
+            let Some(mesh) = self.scene.get_mesh(mesh_id) else {
+                continue;
+            };
+            if !mesh.aabb.is_valid() {
+                continue;
+            }
+
+            let world_aabb = mesh.aabb.transform(node.world_matrix);
+            if !world_aabb.is_valid() || world_aabb.max.y <= ground_y_cutoff {
+                continue;
+            }
+
+            let was_culled = self.camera_culled_entities.contains(&eid);
+            let near_r = cam_comp.near_cull_distance + if was_culled { 0.20 } else { 0.0 };
+            let sight_r = cam_comp.sightline_cull_radius + if was_culled { 0.12 } else { 0.0 };
+
+            // Condition A: geometry very close to camera lens.
+            let closest = cam_pos.clamp(world_aabb.min, world_aabb.max);
+            let dist_to_cam = cam_pos.distance(closest);
+            let cond_near = dist_to_cam < near_r && (closest - cam_pos).dot(cam_fwd) > -0.35;
+
+            // Condition B: geometry obstructing sightline between camera and character.
+            let mut cond_sight = false;
+            if !cond_near && max_sight_t > 0.05 {
+                let expanded = Aabb {
+                    min: world_aabb.min - Vec3::splat(sight_r),
+                    max: world_aabb.max + Vec3::splat(sight_r),
+                };
+                if ray_aabb_hit(cam_pos, sight_dir, expanded, max_sight_t).is_some() {
+                    let inv_world = node.world_matrix.inverse();
+                    if inv_world.is_finite() {
+                        'ray_loop: for sray in &sight_rays {
+                            let local_o = inv_world.transform_point3(sray.origin);
+                            let local_d = inv_world.transform_vector3(sray.dir);
+                            if ray_aabb_hit(local_o, local_d, mesh.aabb, max_sight_t).is_none() {
+                                continue;
+                            }
+                            for tri in mesh.indices.as_chunks::<3>().0 {
+                                let v0 = Vec3::from(mesh.vertices[tri[0] as usize].position);
+                                let v1 = Vec3::from(mesh.vertices[tri[1] as usize].position);
+                                let v2 = Vec3::from(mesh.vertices[tri[2] as usize].position);
+                                if ray_triangle_two_sided(local_o, local_d, v0, v1, v2, max_sight_t)
+                                    .is_some()
+                                {
+                                    cond_sight = true;
+                                    break 'ray_loop;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cond_near || cond_sight {
+                next_culled.insert(eid);
+                if let Some(fur_id) = node.fur.as_ref().and_then(|f| f.fur_child_entity) {
+                    next_culled.insert(fur_id);
+                }
+            }
+        }
+
+        self.camera_culled_entities = next_culled;
+    }
+
+    /// Universal editor ray picking: tests all enabled mesh triangles (even without physics
+    /// colliders), non-mesh helper nodes (cameras, lights, audio emitters), and collider-only bodies.
+    pub fn pick_entity_from_ray(
+        &self,
+        ray: Ray,
+        max_dist: f32,
+    ) -> Option<(EntityId, Vec3, f32)> {
+        let dir_len = ray.dir.length();
+        if !dir_len.is_finite() || dir_len <= 1e-6 || max_dist <= 0.0 {
+            return None;
+        }
+        let dir = ray.dir / dir_len;
+        let norm_ray = Ray::new(ray.origin, dir);
+        let mut best: Option<(EntityId, Vec3, f32)> = None;
+        let mut best_t = max_dist;
+
+        // 1. Triangle-accurate picking across all effectively enabled meshes.
+        for (&eid, node) in self.scene.nodes() {
+            if !self.scene.is_effectively_enabled(eid) {
+                continue;
+            }
+            let Some(mr) = node.mesh_renderer else {
+                continue;
+            };
+            let mesh_id = mr.dynamic_mesh.unwrap_or(mr.mesh_id);
+            let Some(mesh) = self.scene.get_mesh(mesh_id) else {
+                continue;
+            };
+            let inv_world = node.world_matrix.inverse();
+            if !inv_world.is_finite() {
+                continue;
+            }
+            let local_o = inv_world.transform_point3(norm_ray.origin);
+            let local_d = inv_world.transform_vector3(norm_ray.dir);
+            if mesh.aabb.is_valid() && ray_aabb_hit(local_o, local_d, mesh.aabb, best_t).is_none() {
+                continue;
+            }
+            let mut local_best = best_t;
+            let mut hit_this = false;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if i0 >= mesh.vertices.len() || i1 >= mesh.vertices.len() || i2 >= mesh.vertices.len()
+                {
+                    continue;
+                }
+                let v0 = Vec3::from(mesh.vertices[i0].position);
+                let v1 = Vec3::from(mesh.vertices[i1].position);
+                let v2 = Vec3::from(mesh.vertices[i2].position);
+                if let Some(t) = ray_triangle_two_sided(local_o, local_d, v0, v1, v2, local_best) {
+                    local_best = t;
+                    hit_this = true;
+                }
+            }
+            if hit_this && local_best < best_t {
+                best_t = local_best;
+                best = Some((eid, norm_ray.origin + dir * best_t, best_t));
+            }
+        }
+
+        // 2. Adaptive pick spheres for non-mesh helper objects (cameras, lights, audio emitters).
+        for (&eid, node) in self.scene.nodes() {
+            if !self.scene.is_effectively_enabled(eid) || node.mesh_renderer.is_some() {
+                continue;
+            }
+            if node.camera.is_none() && node.light.is_none() && node.audio.is_none() {
+                continue;
+            }
+            let center = node.world_matrix.w_axis.truncate();
+            let radius = (center.distance(norm_ray.origin) * 0.038).clamp(0.28, 1.15);
+            if let Some(t) = ray_sphere_hit(norm_ray.origin, dir, center, radius, best_t) {
+                best_t = t;
+                best = Some((eid, norm_ray.origin + dir * best_t, best_t));
+            }
+        }
+
+        // 3. Physics fallback for collider-only entities (no MeshRenderer).
+        if let Some((eid, hit_p, dist)) = self.physics.raycast_pick_entity(norm_ray, best_t) {
+            if dist < best_t
+                && self
+                    .scene
+                    .get(eid)
+                    .is_some_and(|n| n.mesh_renderer.is_none())
+            {
+                best = Some((eid, hit_p, dist));
+            }
+        }
+
+        best
+    }
+
     /// Enters Play Mode, snapshotting the Editor scene for clean restoration on Stop.
     pub fn enter_play_mode(&mut self) {
         if self.play_mode {
@@ -505,6 +964,7 @@ impl EngineState {
         self.editor_viewport_mode_backup = self.render_config.viewport_mode;
         self.render_config.viewport_mode = ViewportRenderMode::PathTracer;
         self.fur_runtime.clear();
+        self.camera_culled_entities.clear();
         self.saved_editor_snapshot = self.scene.to_json_string().ok();
         self.saved_platformer_backup = self.platformer.clone();
         self.play_mode = true;
@@ -521,12 +981,35 @@ impl EngineState {
         self.physics = PhysicsWorld::new();
         self.physics.sync_from_scene(&self.scene);
         self.was_character_grounded = true;
-        self.script_hud_line1 = None;
-        self.script_hud_line2 = None;
-        self.script_banner = None;
-        self.script_projectiles.clear();
-        self.spawn_counter = 0;
-        self.snap_third_person_camera();
+        if self.main_camera_entity().is_some() {
+            let active_id = self.active_character;
+            let (cam_fwd_xz, cam_right_xz) = self.play_camera_movement_basis();
+            let foot_pos = (self.scene.get(active_id).is_some())
+                .then(|| self.character_foot_pivot(active_id));
+            let cam_ctx = ScriptFrameContext {
+                active_character: (self.scene.get(active_id).is_some()).then_some(active_id),
+                cam_fwd_xz,
+                cam_right_xz,
+                player_foot_pos: foot_pos,
+                player_vel_y: 0.0,
+                player_grounded: true,
+            };
+            let empty_input = InputState::new();
+            let cam_cmds = self.scripts.tick_filtered(
+                &self.scene,
+                &empty_input,
+                0.0,
+                0.0,
+                &cam_ctx,
+                &mut self.console,
+                |n| n.camera.is_some(),
+            );
+            let _ = ScriptRuntime::apply_scene_commands(&cam_cmds, &mut self.scene, &mut self.console);
+            self.scene.propagate_transforms();
+            self.update_camera_occlusion_culling();
+        } else {
+            self.snap_third_person_camera();
+        }
         self.cursor_grab_requested = true;
         self.console.info("Engine", "Modo Play iniciado (Path Tracer ativo).");
     }
@@ -542,6 +1025,7 @@ impl EngineState {
         self.input.set_cursor_locked(false);
         self.render_config.viewport_mode = ViewportRenderMode::Raster;
         self.fur_runtime.clear();
+        self.camera_culled_entities.clear();
 
         if let Some(snapshot) = self.saved_editor_snapshot.take() {
             if let Ok(restored) = SceneGraph::from_json_string(&snapshot) {
@@ -704,7 +1188,7 @@ impl EngineState {
         self.physics.sync_from_scene(&self.scene);
 
         let active_id = self.active_character;
-        let (cam_fwd_xz, cam_right_xz) = self.third_person_camera.movement_basis();
+        let (cam_fwd_xz, cam_right_xz) = self.play_camera_movement_basis();
         let foot_pos_pre = self.character_foot_pivot(active_id);
         let active_vy = self
             .physics
@@ -783,7 +1267,7 @@ impl EngineState {
             }
         }
 
-        // Execute all enabled Rhai scripts (100% script-driven character & world gameplay).
+        // Pass 1: execute all non-camera Rhai scripts (100% script-driven gameplay).
         let frame_ctx = ScriptFrameContext {
             active_character: Some(active_id),
             cam_fwd_xz,
@@ -792,13 +1276,14 @@ impl EngineState {
             player_vel_y: active_vy,
             player_grounded: active_grounded,
         };
-        script_cmds.extend(self.scripts.tick_with_context(
+        script_cmds.extend(self.scripts.tick_filtered(
             &self.scene,
             &self.input,
             self.time_sec,
             dt,
             &frame_ctx,
             &mut self.console,
+            |n| n.camera.is_none(),
         ));
 
         let fx = ScriptRuntime::apply_scene_commands(&script_cmds, &mut self.scene, &mut self.console);
@@ -1054,16 +1539,56 @@ impl EngineState {
         crate::fur::step_fur_system(self, dt);
         self.scene.propagate_transforms();
 
-        // Update third-person camera with spring-arm collision avoidance.
-        let pivot = self.character_foot_pivot(active_id);
-        self.third_person_camera.aspect = self.viewport_aspect;
-        let cam_state = self.third_person_camera.update(
-            pivot,
-            &self.input,
-            dt,
-            |p, d| self.physics.raycast_camera_spring_arm(p, d, Some(active_id), 0.18),
-        );
+        // Pass 2: execute camera scripts using post-movement player position, then occlusion culling.
+        if self.main_camera_entity().is_some() {
+            let post_foot = (self.scene.get(active_id).is_some())
+                .then(|| self.character_foot_pivot(active_id));
+            let post_vy = self
+                .physics
+                .character_states
+                .get(&active_id)
+                .map(|s| s.vertical_velocity)
+                .unwrap_or(0.0);
+            let post_grounded = self
+                .physics
+                .character_states
+                .get(&active_id)
+                .map(|s| s.grounded)
+                .unwrap_or(self.was_character_grounded);
+            let (cur_fwd_xz, cur_right_xz) = self.play_camera_movement_basis();
+            let cam_ctx = ScriptFrameContext {
+                active_character: (self.scene.get(active_id).is_some()).then_some(active_id),
+                cam_fwd_xz: cur_fwd_xz,
+                cam_right_xz: cur_right_xz,
+                player_foot_pos: post_foot,
+                player_vel_y: post_vy,
+                player_grounded: post_grounded,
+            };
+            let cam_cmds = self.scripts.tick_filtered(
+                &self.scene,
+                &self.input,
+                self.time_sec,
+                dt,
+                &cam_ctx,
+                &mut self.console,
+                |n| n.camera.is_some(),
+            );
+            let _ = ScriptRuntime::apply_scene_commands(&cam_cmds, &mut self.scene, &mut self.console);
+            self.scene.propagate_transforms();
+            self.update_camera_occlusion_culling();
+        } else {
+            let pivot = self.character_foot_pivot(active_id);
+            self.third_person_camera.aspect = self.viewport_aspect;
+            let _ = self.third_person_camera.update(
+                pivot,
+                &self.input,
+                dt,
+                |p, d| self.physics.raycast_camera_spring_arm(p, d, Some(active_id), 0.18),
+            );
+            self.camera_culled_entities.clear();
+        }
 
+        let cam_state = self.current_camera_state();
         self.audio
             .set_listener(ListenerState::from_camera(&cam_state));
         self.audio.sync_scene(&self.scene);
@@ -1071,22 +1596,49 @@ impl EngineState {
 
     /// Returns the active [`CameraState`] for rendering based on `play_mode`.
     pub fn current_camera_state(&self) -> CameraState {
-        if self.play_mode && self.scene.get(self.active_character).is_some() {
-            CameraState {
-                position: self.third_person_camera.current_pos,
-                target: self.third_person_camera.current_target,
-                up: Vec3::Y,
-                fov_y_rad: self.third_person_camera.current_fov_deg.to_radians(),
-                aspect: self.viewport_aspect.max(1e-4),
-                near: self.third_person_camera.near.max(1e-5),
-                far: self
-                    .third_person_camera
-                    .far
-                    .max(self.third_person_camera.near + 1.0),
+        if self.play_mode {
+            if let Some(cam_id) = self.main_camera_entity() {
+                if let Some(node) = self.scene.get(cam_id) {
+                    if let Some(cam) = node.camera.as_ref() {
+                        let pos = node.world_matrix.w_axis.truncate();
+                        let fwd = node
+                            .world_matrix
+                            .transform_vector3(Vec3::NEG_Z)
+                            .normalize_or(Vec3::NEG_Z);
+                        let target = cam
+                            .look_target
+                            .map(Vec3::from)
+                            .filter(|t| (*t - pos).length_squared() > 1e-6)
+                            .unwrap_or_else(|| pos + fwd * 5.0);
+                        let near = cam.near.max(1e-5);
+                        return CameraState {
+                            position: pos,
+                            target,
+                            up: Vec3::Y,
+                            fov_y_rad: cam.fov_y_deg.clamp(15.0, 120.0).to_radians(),
+                            aspect: self.viewport_aspect.max(1e-4),
+                            near,
+                            far: cam.far.max(near + 1.0),
+                        };
+                    }
+                }
             }
-        } else {
-            self.editor_camera.to_camera_state(self.viewport_aspect)
+            if self.scene.get(self.active_character).is_some() {
+                return CameraState {
+                    position: self.third_person_camera.current_pos,
+                    target: self.third_person_camera.current_target,
+                    up: Vec3::Y,
+                    fov_y_rad: self.third_person_camera.current_fov_deg.to_radians(),
+                    aspect: self.viewport_aspect.max(1e-4),
+                    near: self.third_person_camera.near.max(1e-5),
+                    far: self
+                        .third_person_camera
+                        .far
+                        .max(self.third_person_camera.near + 1.0),
+                };
+            }
         }
+        self.editor_camera.to_camera_state(self.viewport_aspect)
     }
 
     /// Spawns a new primitive or light entity in front of the editor camera and selects it.
@@ -1263,6 +1815,31 @@ impl EngineState {
                 }
                 ("Novo_Emissor_Audio", id)
             }
+            SpawnPrimitiveKind::Camera => {
+                let has_main = self.main_camera_entity().is_some();
+                let cam_name = if has_main {
+                    "Nova_Camera"
+                } else {
+                    "Camera_Principal"
+                };
+                let id = self.scene.create_node(cam_name, None);
+                if let Some(n) = self.scene.get_mut(id) {
+                    n.local_transform = Transform::from_position(spawn_pos);
+                    n.camera = Some(CameraComp {
+                        is_main: !has_main,
+                        ..Default::default()
+                    });
+                    n.script = Some(scene::ScriptComp {
+                        name: "third_person_camera".to_string(),
+                        source: include_str!(
+                            "../../../examples/ColinaDoSino/assets/scripts/third_person_camera.rhai"
+                        )
+                        .to_string(),
+                        enabled: true,
+                    });
+                }
+                (cam_name, id)
+            }
             SpawnPrimitiveKind::Empty => {
                 let id = self.scene.create_node("Objeto_Vazio", None);
                 if let Some(n) = self.scene.get_mut(id) {
@@ -1434,8 +2011,10 @@ impl EngineState {
     }
 
     /// Saves the current [`SceneGraph`] as JSON.
-    pub fn save_scene_file(&self, path: &Path) -> Result<(), String> {
-        save_scene_json(&self.scene, path)
+    pub fn save_scene_file(&mut self, path: &Path) -> Result<(), String> {
+        save_scene_json(&self.scene, path)?;
+        self.active_scene_path = Some(path.to_path_buf());
+        Ok(())
     }
 
     /// Loads a [`SceneGraph`] from JSON, resetting simulation/physics/scripts cleanly.
@@ -1470,6 +2049,8 @@ impl EngineState {
 
         let first_root = self.scene.roots().first().copied();
         self.select_entity(first_root);
+        self.active_scene_path = Some(path.to_path_buf());
+        self.camera_culled_entities.clear();
         self.scene_needs_full_rebuild = true;
         self.console.info(
             "Cena",
@@ -1498,6 +2079,8 @@ impl EngineState {
         self.script_banner = None;
         self.script_projectiles.clear();
         self.spawn_counter = 0;
+        self.active_scene_path = None;
+        self.camera_culled_entities.clear();
         self.audio.stop_all();
 
         match preset {
@@ -1532,7 +2115,19 @@ impl EngineState {
                 self.editor_camera.yaw = 0.04;
                 self.editor_camera.pitch = (-13.0_f32).to_radians();
             }
+            ScenePreset::DeadSpaceStation => {
+                let info = crate::deadspace::build_deadspace_scene(&mut self.console);
+                self.scene = info.scene;
+                self.platformer = None;
+                self.active_character = info.aegis_id;
+                self.select_entity(Some(info.reactor_core_id));
+                self.editor_camera.position = Vec3::new(0.42, 2.20, 9.40);
+                self.editor_camera.yaw = 0.025;
+                self.editor_camera.pitch = (-3.0_f32).to_radians();
+                self.editor_camera.orbit_distance = 12.0;
+            }
         }
+        preset.recommended_render_lighting(&mut self.render_config);
 
         self.physics = PhysicsWorld::new();
         self.physics.sync_from_scene(&self.scene);
@@ -1564,4 +2159,90 @@ pub fn valid_parent_candidates(scene: &SceneGraph, entity: EntityId) -> Vec<(Ent
         .collect();
     out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// Slab-method ray vs AABB intersection without normalizing `dir` so `t` stays in ray units.
+fn ray_aabb_hit(origin: Vec3, dir: Vec3, aabb: Aabb, max_t: f32) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = max_t;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let mn = aabb.min[axis];
+        let mx = aabb.max[axis];
+        if d.abs() < 1e-8 {
+            if o < mn || o > mx {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (mn - o) * inv_d;
+            let mut t2 = (mx - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Two-sided Möller–Trumbore ray vs triangle intersection without normalizing `dir`.
+fn ray_triangle_two_sided(
+    origin: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-8 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = origin - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t > 1e-4 && t < max_t {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Analytic ray vs sphere intersection assuming `dir` is normalized.
+fn ray_sphere_hit(origin: Vec3, dir: Vec3, center: Vec3, radius: f32, max_t: f32) -> Option<f32> {
+    let oc = origin - center;
+    let b = oc.dot(dir);
+    let c = oc.length_squared() - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let t0 = -b - sq;
+    if t0 > 1e-4 && t0 < max_t {
+        return Some(t0);
+    }
+    let t1 = -b + sq;
+    if t1 > 1e-4 && t1 < max_t {
+        return Some(t1);
+    }
+    None
 }

@@ -37,20 +37,21 @@ pub fn active_assets_dir() -> Option<PathBuf> {
     active_project_dir().map(|d| d.join("assets"))
 }
 
-/// Locates the bundled `examples/ColinaDoSino` sample project directory on disk, if present.
-pub fn default_example_project_dir() -> Option<PathBuf> {
+/// Locates a bundled example project directory under `examples/<folder_name>`.
+pub fn find_example_project_dir(folder_name: &str) -> Option<PathBuf> {
+    let rel = format!("examples/{folder_name}");
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("examples/ColinaDoSino"));
+        candidates.push(cwd.join(&rel));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("examples/ColinaDoSino"));
-            candidates.push(exe_dir.join("../../examples/ColinaDoSino"));
-            candidates.push(exe_dir.join("../../../examples/ColinaDoSino"));
+            candidates.push(exe_dir.join(&rel));
+            candidates.push(exe_dir.join("../../").join(&rel));
+            candidates.push(exe_dir.join("../../../").join(&rel));
         }
     }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/ColinaDoSino"));
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../").join(&rel));
 
     for cand in candidates {
         if cand.join("assets").is_dir() {
@@ -58,6 +59,16 @@ pub fn default_example_project_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locates the bundled `examples/ColinaDoSino` sample project directory on disk, if present.
+pub fn default_example_project_dir() -> Option<PathBuf> {
+    find_example_project_dir("ColinaDoSino")
+}
+
+/// Locates the bundled `examples/EstacaoAcheron` (Dead Space sci-fi) sample project directory.
+pub fn deadspace_example_project_dir() -> Option<PathBuf> {
+    find_example_project_dir("EstacaoAcheron")
 }
 
 /// Returns the canonical absolute path to the active project's `assets/` folder.

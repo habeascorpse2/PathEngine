@@ -212,3 +212,48 @@ impl Default for FurComp {
         }
     }
 }
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_near_cull_dist() -> f32 {
+    1.35
+}
+
+fn default_sightline_radius() -> f32 {
+    0.48
+}
+
+/// Camera component attached to a [`crate::SceneNode`] for script-driven Play Mode viewing
+/// and camera occlusion culling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraComp {
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+    pub is_main: bool,
+    #[serde(default = "default_true")]
+    pub occluder_culling: bool,
+    #[serde(default = "default_near_cull_dist")]
+    pub near_cull_distance: f32,
+    #[serde(default = "default_sightline_radius")]
+    pub sightline_cull_radius: f32,
+    #[serde(default)]
+    pub look_target: Option<[f32; 3]>,
+}
+
+impl Default for CameraComp {
+    fn default() -> Self {
+        Self {
+            fov_y_deg: 58.0,
+            near: 0.05,
+            far: 500.0,
+            is_main: true,
+            occluder_culling: true,
+            near_cull_distance: default_near_cull_dist(),
+            sightline_cull_radius: default_sightline_radius(),
+            look_target: None,
+        }
+    }
+}

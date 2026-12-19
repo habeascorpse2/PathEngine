@@ -148,6 +148,10 @@ pub fn script_templates() -> &'static [(&'static str, &'static str)] {
             "Impulso Físico",
             "fn on_collision(other_name, impact_speed) {\n    if impact_speed > 0.3 {\n        apply_impulse(0.0, 5.0, 0.0);\n        play_sound(\"physics_hit\", 0.8);\n    }\n}\n",
         ),
+        (
+            "Câmera em 3ª Pessoa",
+            include_str!("../../../examples/ColinaDoSino/assets/scripts/third_person_camera.rhai"),
+        ),
     ]
 }
 
@@ -693,6 +697,12 @@ fn draw_script_api_reference(ui: &mut Ui, script_state: &mut ScriptEditorState) 
         ("play_sound(clip, vol)", "\n    play_sound(\"chime\", 0.9);\n"),
         ("is_key_down(\"E\")", "is_key_down(\"E\")"),
         ("is_key_just_pressed(\"E\")", "is_key_just_pressed(\"E\")"),
+        ("mouse_delta_x()", "mouse_delta_x()"),
+        ("mouse_delta_y()", "mouse_delta_y()"),
+        ("scroll_delta()", "scroll_delta()"),
+        ("is_cursor_locked()", "is_cursor_locked()"),
+        ("set_look_at(x, y, z)", "\n    set_look_at(ctx.player_pos_x, ctx.player_pos_y + 1.5, ctx.player_pos_z);\n"),
+        ("set_camera_fov(deg)", "\n    set_camera_fov(58.0);\n"),
     ];
 
     let ref_h = ui.available_height().max(60.0);

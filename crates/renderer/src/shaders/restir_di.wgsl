@@ -15,6 +15,8 @@ struct DIReservoir {
 @group(1) @binding(5) var gb_albedo_metal: texture_2d<f32>;
 @group(1) @binding(6) var gb_motion_inst: texture_2d<f32>;
 @group(1) @binding(7) var raw_radiance: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(8) var prev_gb_pos_depth: texture_2d<f32>;
+@group(1) @binding(9) var prev_gb_norm_rough: texture_2d<f32>;
 
 struct DiEval {
     radiance: vec3<f32>,
@@ -180,6 +182,26 @@ fn di_surface_similar(px: vec2<i32>, qx: vec2<i32>) -> bool {
     return true;
 }
 
+fn di_surface_similar_temporal(px: vec2<i32>, qx: vec2<i32>) -> bool {
+    let pd0 = textureLoad(gb_pos_depth, px, 0);
+    let pd1 = textureLoad(prev_gb_pos_depth, qx, 0);
+    if (pd0.w < 0.0 || pd1.w < 0.0) {
+        return false;
+    }
+    if (abs(pd0.w - pd1.w) / max(pd0.w, 1e-4) > 0.10) {
+        return false;
+    }
+    let nr0 = textureLoad(gb_norm_rough, px, 0);
+    let nr1 = textureLoad(prev_gb_norm_rough, qx, 0);
+    if (dot(nr0.xyz, nr1.xyz) < 0.90) {
+        return false;
+    }
+    if (abs(nr0.w - nr1.w) > 0.25) {
+        return false;
+    }
+    return true;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn restir_di_initial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u.dims_frame.x;
@@ -326,7 +348,7 @@ fn restir_di_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let qx = clamp(vec2<i32>(prev_uv * vec2<f32>(f32(w), f32(h))), vec2<i32>(0), vec2<i32>(i32(w) - 1, i32(h) - 1));
-    if (!di_surface_similar(vec2<i32>(px), qx)) {
+    if (!di_surface_similar_temporal(vec2<i32>(px), qx)) {
         return;
     }
 
@@ -378,10 +400,11 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wo = safe_normalize(u.camera_pos.xyz - ph.world_pos_t.xyz, vec3<f32>(0.0, 0.0, 1.0));
     let n_eff = select(-ph.geom_norm_u.xyz, ph.geom_norm_u.xyz, dot(ph.geom_norm_u.xyz, wo) >= 0.0);
 
-    // Spatial reuse
+    // Spatial reuse with deferred single shadow ray on the winning candidate
     if (u.pt_flags.y != 0u && u.pt_flags.z > 0u) {
         let taps = min(u.pt_flags.z, 12u);
         let radius = max(u.pt_floats.x, 2.0);
+        var winner_from_neighbor = false;
         for (var t = 0u; t < taps; t = t + 1u) {
             let u2 = rand2(&rng);
             let r = radius * sqrt(u2.x);
@@ -405,13 +428,24 @@ fn restir_di_spatial_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ev_q = eval_di_candidate(ph, mat, wo, q_res);
             var w_q = 0.0;
             if (ev_q.target_p > 0.0 && q_res.weight_m_target.w > 0.0) {
-                if (!trace_shadow_ray(ph.world_pos_t.xyz + n_eff * 1e-3, ev_q.wi, ev_q.max_dist)) {
-                    w_q = ev_q.target_p * q_res.weight_m_target.w * q_res.weight_m_target.y;
-                }
+                w_q = ev_q.target_p * q_res.weight_m_target.w * q_res.weight_m_target.y;
             }
+            let prev_w_sum = res.weight_m_target.x;
+            let prev_idx_val = res.meta0.x;
+            let prev_pos_val = res.sample_pos_kind;
             di_update(&res, q_res, w_q, ev_q.target_p, &rng);
+            if (w_q > 0.0 && (res.weight_m_target.x > prev_w_sum) && (res.meta0.x != prev_idx_val || any(res.sample_pos_kind != prev_pos_val))) {
+                winner_from_neighbor = true;
+            }
         }
         di_finalize(&res);
+        if (winner_from_neighbor && res.meta0.y != 0u && res.weight_m_target.w > 0.0) {
+            let ev_win = eval_di_candidate(ph, mat, wo, res);
+            if (ev_win.target_p <= 0.0 || trace_shadow_ray(ph.world_pos_t.xyz + n_eff * 1e-3, ev_win.wi, ev_win.max_dist)) {
+                res.weight_m_target.x = 0.0;
+                res.weight_m_target.w = 0.0;
+            }
+        }
     }
 
     di_prev[idx] = res;

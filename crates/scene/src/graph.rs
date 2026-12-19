@@ -11,7 +11,8 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 
 use crate::components::{
-    AnimatorComp, AudioComp, CharacterComp, FurComp, MeshRendererComp, PhysicsComp, ScriptComp,
+    AnimatorComp, AudioComp, CameraComp, CharacterComp, FurComp, MeshRendererComp, PhysicsComp,
+    ScriptComp,
 };
 
 /// A single entity in the [`SceneGraph`] hierarchy with transform and optional components.
@@ -34,6 +35,8 @@ pub struct SceneNode {
     pub character: Option<CharacterComp>,
     #[serde(default)]
     pub fur: Option<FurComp>,
+    #[serde(default)]
+    pub camera: Option<CameraComp>,
     #[serde(default)]
     pub prefab_source: Option<String>,
 }
@@ -58,6 +61,7 @@ impl SceneNode {
             audio: None,
             character: None,
             fur: None,
+            camera: None,
             prefab_source: None,
         }
     }

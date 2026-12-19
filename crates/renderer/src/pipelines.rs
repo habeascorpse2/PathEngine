@@ -8,7 +8,9 @@ const GBUFFER_WGSL: &str = include_str!("shaders/gbuffer.wgsl");
 const PATHTRACE_WGSL: &str = include_str!("shaders/pathtrace.wgsl");
 const RESTIR_DI_WGSL: &str = include_str!("shaders/restir_di.wgsl");
 const RESTIR_PT_WGSL: &str = include_str!("shaders/restir_pt.wgsl");
+const RESTIR_PT_UTIL_WGSL: &str = include_str!("shaders/restir_pt_util.wgsl");
 const DENOISE_WGSL: &str = include_str!("shaders/denoise.wgsl");
+const TAA_WGSL: &str = include_str!("shaders/taa.wgsl");
 const TONEMAP_WGSL: &str = include_str!("shaders/tonemap.wgsl");
 const RASTER_WGSL: &str = include_str!("shaders/raster.wgsl");
 
@@ -19,6 +21,7 @@ pub struct RendererPipelines {
     pub pathtrace_bgl: wgpu::BindGroupLayout,
     pub restir_bgl: wgpu::BindGroupLayout,
     pub denoise_bgl: wgpu::BindGroupLayout,
+    pub taa_bgl: wgpu::BindGroupLayout,
     pub tonemap_bgl: wgpu::BindGroupLayout,
     pub raster_bgl: wgpu::BindGroupLayout,
 
@@ -29,11 +32,18 @@ pub struct RendererPipelines {
     pub restir_di_temporal: wgpu::ComputePipeline,
     pub restir_di_spatial_shade: wgpu::ComputePipeline,
     pub restir_pt_initial: wgpu::ComputePipeline,
+    pub restir_pt_duplication_map: wgpu::ComputePipeline,
     pub restir_pt_temporal: wgpu::ComputePipeline,
     pub restir_pt_spatial_shade: wgpu::ComputePipeline,
+    pub restir_pt_spatial_pair: wgpu::ComputePipeline,
+    pub restir_pt_spatial_pair_copy: wgpu::ComputePipeline,
+    pub restir_pt_finalize_replay_queue: wgpu::ComputePipeline,
+    pub restir_pt_random_replay: wgpu::ComputePipeline,
     pub accum_progressive: wgpu::ComputePipeline,
     pub denoise_temporal: wgpu::ComputePipeline,
     pub denoise_atrous: wgpu::ComputePipeline,
+    pub reblur_blur: wgpu::ComputePipeline,
+    pub taa_resolve: wgpu::ComputePipeline,
     pub tonemap: wgpu::ComputePipeline,
     pub raster_sky: wgpu::RenderPipeline,
     pub raster_mesh: wgpu::RenderPipeline,
@@ -48,6 +58,7 @@ impl RendererPipelines {
         let pathtrace_bgl = create_pathtrace_bgl(device);
         let restir_bgl = create_restir_bgl(device);
         let denoise_bgl = create_denoise_bgl(device);
+        let taa_bgl = create_taa_bgl(device);
         let tonemap_bgl = create_tonemap_bgl(device);
         let raster_bgl = create_raster_bgl(device);
 
@@ -60,7 +71,9 @@ impl RendererPipelines {
         let pathtrace_mod = shader_module(device, "pathtrace_shader", &pathtrace_src);
         let restir_di_mod = shader_module(device, "restir_di_shader", &restir_di_src);
         let restir_pt_mod = shader_module(device, "restir_pt_shader", &restir_pt_src);
+        let restir_pt_util_mod = shader_module(device, "restir_pt_util_shader", RESTIR_PT_UTIL_WGSL);
         let denoise_mod = shader_module(device, "denoise_shader", DENOISE_WGSL);
+        let taa_mod = shader_module(device, "taa_shader", TAA_WGSL);
         let tonemap_mod = shader_module(device, "tonemap_shader", TONEMAP_WGSL);
         let raster_mod = shader_module(device, "raster_shader", RASTER_WGSL);
 
@@ -68,7 +81,22 @@ impl RendererPipelines {
         let pathtrace_layout =
             pipeline_layout(device, "pathtrace_layout", &[Some(&scene_bgl), Some(&pathtrace_bgl)]);
         let restir_layout = pipeline_layout(device, "restir_layout", &[Some(&scene_bgl), Some(&restir_bgl)]);
+        let restir_pt_spatial_pair = compute_pipeline(
+            device,
+            "restir_pt_spatial_pair",
+            &restir_layout,
+            &restir_pt_mod,
+            "restir_pt_spatial_pair",
+        );
+        let restir_pt_spatial_pair_copy = compute_pipeline(
+            device,
+            "restir_pt_spatial_pair_copy",
+            &restir_layout,
+            &restir_pt_util_mod,
+            "restir_pt_spatial_pair_copy",
+        );
         let denoise_layout = pipeline_layout(device, "denoise_layout", &[Some(&denoise_bgl)]);
+        let taa_layout = pipeline_layout(device, "taa_layout", &[Some(&taa_bgl)]);
         let tonemap_layout = pipeline_layout(device, "tonemap_layout", &[Some(&tonemap_bgl)]);
         let raster_layout = pipeline_layout(device, "raster_layout", &[Some(&raster_bgl)]);
 
@@ -83,6 +111,7 @@ impl RendererPipelines {
             pathtrace_bgl,
             restir_bgl,
             denoise_bgl,
+            taa_bgl,
             tonemap_bgl,
             raster_bgl,
 
@@ -93,11 +122,18 @@ impl RendererPipelines {
             restir_di_temporal: compute_pipeline(device, "restir_di_temporal", &restir_layout, &restir_di_mod, "restir_di_temporal"),
             restir_di_spatial_shade: compute_pipeline(device, "restir_di_spatial_shade", &restir_layout, &restir_di_mod, "restir_di_spatial_shade"),
             restir_pt_initial: compute_pipeline(device, "restir_pt_initial", &restir_layout, &restir_pt_mod, "restir_pt_initial"),
+            restir_pt_duplication_map: compute_pipeline(device, "restir_pt_duplication_map", &restir_layout, &restir_pt_util_mod, "restir_pt_duplication_map"),
             restir_pt_temporal: compute_pipeline(device, "restir_pt_temporal", &restir_layout, &restir_pt_mod, "restir_pt_temporal"),
             restir_pt_spatial_shade: compute_pipeline(device, "restir_pt_spatial_shade", &restir_layout, &restir_pt_mod, "restir_pt_spatial_shade"),
+            restir_pt_spatial_pair,
+            restir_pt_spatial_pair_copy,
+            restir_pt_finalize_replay_queue: compute_pipeline(device, "restir_pt_finalize_replay_queue", &restir_layout, &restir_pt_util_mod, "restir_pt_finalize_replay_queue"),
+            restir_pt_random_replay: compute_pipeline(device, "restir_pt_random_replay", &restir_layout, &restir_pt_mod, "restir_pt_random_replay"),
             accum_progressive: compute_pipeline(device, "accum_progressive", &denoise_layout, &denoise_mod, "accum_progressive"),
             denoise_temporal: compute_pipeline(device, "denoise_temporal", &denoise_layout, &denoise_mod, "denoise_temporal"),
             denoise_atrous: compute_pipeline(device, "denoise_atrous", &denoise_layout, &denoise_mod, "denoise_atrous"),
+            reblur_blur: compute_pipeline(device, "reblur_blur", &denoise_layout, &denoise_mod, "reblur_blur"),
+            taa_resolve: compute_pipeline(device, "taa_main", &taa_layout, &taa_mod, "taa_main"),
             tonemap: compute_pipeline(device, "tonemap_main", &tonemap_layout, &tonemap_mod, "tonemap_main"),
             raster_sky,
             raster_mesh,
@@ -267,6 +303,33 @@ fn create_restir_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             tex_2d_unfilterable(5),
             tex_2d_unfilterable(6),
             storage_tex_write(7, wgpu::TextureFormat::Rgba32Float),
+            tex_2d_unfilterable(8),
+            tex_2d_unfilterable(9),
+            storage_entry(10, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            },
+            storage_entry(12, false),
+        ],
+    })
+}
+
+fn create_taa_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("taa_bgl"),
+        entries: &[
+            uniform_entry(0),
+            tex_2d_unfilterable(1),
+            tex_2d_unfilterable(2),
+            tex_2d_unfilterable(3),
+            storage_tex_write(4, wgpu::TextureFormat::Rgba32Float),
         ],
     })
 }
@@ -405,7 +468,11 @@ fn create_raster_sky_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: 4,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     })
@@ -464,7 +531,11 @@ fn create_raster_mesh_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: 4,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     })

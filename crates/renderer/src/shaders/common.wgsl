@@ -249,7 +249,14 @@ struct RawBvhHit {
     tri_id: u32,
 };
 
-fn trace_bvh_raw(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32, any_hit: bool, out_hit: ptr<function, RawBvhHit>) -> bool {
+fn trace_bvh_raw(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    max_t_in: f32,
+    any_hit: bool,
+    skip_cam_hidden: bool,
+    out_hit: ptr<function, RawBvhHit>,
+) -> bool {
     (*out_hit).t = -1.0;
     if (u.counts.w == 0u || u.counts.x == 0u || max_t_in <= 1e-4) {
         return false;
@@ -277,7 +284,11 @@ fn trace_bvh_raw(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32, any_hit: bool
             if (t_count > 0u) {
                 for (var ii = 0u; ii < t_count; ii = ii + 1u) {
                     let inst_idx = t_left + ii;
-                    if (any_hit && instances[inst_idx].meta2.y == 0u) {
+                    let inst_flags = instances[inst_idx].meta2.y;
+                    if (any_hit && (inst_flags & 1u) == 0u) {
+                        continue;
+                    }
+                    if (skip_cam_hidden && (inst_flags & 2u) == 0u) {
                         continue;
                     }
                     let w2l = instances[inst_idx].world_to_local;
@@ -401,15 +412,8 @@ fn trace_bvh_raw(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32, any_hit: bool
     return true;
 }
 
-fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInfo {
+fn unpack_bvh_hit(raw: RawBvhHit, dir: vec3<f32>) -> HitInfo {
     var hit: HitInfo;
-    hit.t = -1.0;
-
-    var raw: RawBvhHit;
-    if (!trace_bvh_raw(origin, dir, max_t_in, false, &raw)) {
-        return hit;
-    }
-
     let best_t = raw.t;
     let best_u = raw.u_bary;
     let best_v = raw.v_bary;
@@ -469,10 +473,30 @@ fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInf
     return hit;
 }
 
+fn trace_closest_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInfo {
+    var raw: RawBvhHit;
+    if (!trace_bvh_raw(origin, dir, max_t_in, false, false, &raw)) {
+        var miss: HitInfo;
+        miss.t = -1.0;
+        return miss;
+    }
+    return unpack_bvh_hit(raw, dir);
+}
+
+fn trace_primary_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> HitInfo {
+    var raw: RawBvhHit;
+    if (!trace_bvh_raw(origin, dir, max_t_in, false, true, &raw)) {
+        var miss: HitInfo;
+        miss.t = -1.0;
+        return miss;
+    }
+    return unpack_bvh_hit(raw, dir);
+}
+
 // Returns true if occluded before max_t_in.
 fn trace_shadow_ray(origin: vec3<f32>, dir: vec3<f32>, max_t_in: f32) -> bool {
     var raw: RawBvhHit;
-    return trace_bvh_raw(origin, dir, max_t_in, true, &raw);
+    return trace_bvh_raw(origin, dir, max_t_in, true, false, &raw);
 }
 
 // -----------------------------------------------------------------------------

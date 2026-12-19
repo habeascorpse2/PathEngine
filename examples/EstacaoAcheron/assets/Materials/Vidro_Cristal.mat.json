@@ -1,0 +1,31 @@
+{
+  "name": "Crystal Glass",
+  "base_color": [
+    0.98,
+    0.99,
+    1.0
+  ],
+  "metallic": 0.0,
+  "roughness": 0.02,
+  "subsurface": 0.0,
+  "specular": 0.5,
+  "specular_tint": 0.0,
+  "anisotropic": 0.0,
+  "sheen": 0.0,
+  "sheen_tint": 0.0,
+  "clearcoat": 0.0,
+  "clearcoat_roughness": 0.03,
+  "ior": 1.52,
+  "transmission": 1.0,
+  "emission": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "emission_strength": 0.0,
+  "normal_scale": 1.0,
+  "base_color_tex": null,
+  "normal_tex": null,
+  "metallic_roughness_tex": null,
+  "emissive_tex": null
+}

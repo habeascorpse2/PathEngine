@@ -41,7 +41,7 @@ fn gbuffer_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dir = safe_normalize(p_focus - origin, dir);
     }
 
-    let hit = trace_closest_ray(origin, dir, 1e20);
+    let hit = trace_primary_ray(origin, dir, 1e20);
 
     if (hit.t < 0.0) {
         var ph: PrimaryHit;
@@ -55,7 +55,7 @@ fn gbuffer_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(gb_pos_depth, vec2<i32>(px), vec4<f32>(dir, -1.0));
         textureStore(gb_norm_rough, vec2<i32>(px), vec4<f32>(0.0, 1.0, 0.0, 1.0));
         textureStore(gb_albedo_metal, vec2<i32>(px), vec4<f32>(0.0));
-        textureStore(gb_motion_inst, vec2<i32>(px), vec4<f32>(0.0, 0.0, -1.0, 0.0));
+        textureStore(gb_motion_inst, vec2<i32>(px), vec4<f32>(0.0));
         return;
     }
 
@@ -66,11 +66,22 @@ fn gbuffer_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_clip = u.prev_view_proj * vec4<f32>(prev_world, 1.0);
 
     var motion_uv = vec2<f32>(0.0);
-    if (prev_clip.w > 1e-4) {
-        let curr_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(f32(w), f32(h));
+    var camera_motion_uv = vec2<f32>(0.0);
+    let curr_clip = u.view_proj * vec4<f32>(hit.world_pos, 1.0);
+    if (curr_clip.w > 1e-4 && prev_clip.w > 1e-4) {
+        let curr_ndc = curr_clip.xy / curr_clip.w;
+        let curr_uv_exact = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
         let prev_ndc = prev_clip.xy / prev_clip.w;
-        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-        motion_uv = curr_uv - prev_uv;
+        let prev_uv_exact = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        motion_uv = curr_uv_exact - prev_uv_exact;
+    }
+    let prev_camera_clip = u.prev_view_proj * vec4<f32>(hit.world_pos, 1.0);
+    if (curr_clip.w > 1e-4 && prev_camera_clip.w > 1e-4) {
+        let curr_ndc = curr_clip.xy / curr_clip.w;
+        let prev_camera_ndc = prev_camera_clip.xy / prev_camera_clip.w;
+        let curr_uv_exact = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+        let prev_camera_uv = vec2<f32>(prev_camera_ndc.x * 0.5 + 0.5, 0.5 - prev_camera_ndc.y * 0.5);
+        camera_motion_uv = curr_uv_exact - prev_camera_uv;
     }
 
     var ph: PrimaryHit;
@@ -84,5 +95,5 @@ fn gbuffer_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(gb_pos_depth, vec2<i32>(px), vec4<f32>(hit.world_pos, hit.t));
     textureStore(gb_norm_rough, vec2<i32>(px), vec4<f32>(hit.shad_normal, mat.roughness));
     textureStore(gb_albedo_metal, vec2<i32>(px), vec4<f32>(mat.base_color, mat.metallic));
-    textureStore(gb_motion_inst, vec2<i32>(px), vec4<f32>(motion_uv, f32(inst.meta0.w), f32(hit.material_id)));
+    textureStore(gb_motion_inst, vec2<i32>(px), vec4<f32>(motion_uv, camera_motion_uv));
 }

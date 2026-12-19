@@ -5,6 +5,7 @@ pub mod app;
 pub mod asset_manager;
 pub mod audio_window;
 pub mod cli;
+pub mod deadspace;
 pub mod dnd;
 pub mod engine_state;
 pub mod fur;
@@ -965,7 +966,7 @@ mod tests {
         assert_eq!(state.render_config.play_window_height, 500);
 
         let mut ui_state = crate::ui::StudioUiState {
-            window_render_options_open: true,
+            inspector_tab: crate::ui::InspectorTab::RenderPathTracer,
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -974,6 +975,7 @@ mod tests {
         let mut r3 = None;
         let mut r15 = None;
         for frame in 0..16 {
+            let mut ui_out = crate::ui::UiFrameOutput::default();
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -983,7 +985,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let _ = crate::ui::draw_studio_ui(
+                    ui_out = crate::ui::draw_studio_ui(
                         ui,
                         &mut state,
                         &mut ui_state,
@@ -996,10 +998,12 @@ mod tests {
             );
             out.textures_delta.clear();
 
-            let sz = ctx
-                .memory(|m| m.area_rect(egui::Id::unique("studio_win_render_options")))
-                .map(|r| r.size())
-                .unwrap_or(egui::Vec2::ZERO);
+            assert!(
+                ctx.memory(|m| m.area_rect(egui::Id::unique("studio_win_render_options")))
+                    .is_none(),
+                "render options must be integrated inside the Inspector panel, not a floating window"
+            );
+            let sz = ui_out.viewport_rect.size();
             if frame == 3 {
                 r3 = Some(sz);
             } else if frame == 15 {
@@ -1008,7 +1012,7 @@ mod tests {
         }
         let s3 = r3.unwrap();
         let s15 = r15.unwrap();
-        assert!(s3.x > 100.0 && s3.y > 100.0);
+        assert!(s3.x > 400.0 && s3.y > 200.0, "unexpected viewport rect size: {s3:?}");
         assert!((s15.x - s3.x).abs() <= 1.0 && (s15.y - s3.y).abs() <= 1.0);
 
         // Editor step keeps Raster; Play Mode forces PathTracer; Exit restores Raster
@@ -1137,5 +1141,188 @@ mod tests {
         state.close_project();
         assert!(state.scene.nodes().is_empty());
         assert!(state.project_dir.is_none());
+    }
+
+    #[test]
+    fn save_project_persists_scene_render_config_and_reloads() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pathgame_save_project_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let mut state = EngineState::new_empty(false);
+        state.create_new_project(&tmp_dir).expect("create project");
+        let cube_id = state.spawn_primitive(crate::engine_state::SpawnPrimitiveKind::Cube);
+        if let Some(n) = state.scene.get_mut(cube_id) {
+            n.name = "Cubo_Persistido".to_string();
+            n.local_transform.position = glam::Vec3::new(3.5, 2.25, -4.0);
+        }
+        state.scene.propagate_transforms();
+        state.render_config.max_bounces = 7;
+        state.render_config.play_window_width = 1280;
+        state.render_config.play_window_height = 720;
+        state.editor_camera.position = glam::Vec3::new(9.0, 5.5, 11.0);
+
+        let saved_scene = state.save_project().expect("save project");
+        assert!(saved_scene.is_file());
+        assert!(tmp_dir.join("project.json").is_file());
+
+        let mut reopened = EngineState::new_empty(false);
+        reopened
+            .open_project_dir(&tmp_dir)
+            .expect("reopen saved project");
+        let found = reopened
+            .scene
+            .find_by_name("Cubo_Persistido")
+            .expect("saved cube must reload from default_scene");
+        let pos = reopened.scene.get(found).unwrap().local_transform.position;
+        assert!((pos - glam::Vec3::new(3.5, 2.25, -4.0)).length() < 1e-4);
+        assert_eq!(reopened.render_config.max_bounces, 7);
+        assert_eq!(reopened.render_config.play_window_width, 1280);
+        assert_eq!(reopened.render_config.play_window_height, 720);
+        assert_eq!(
+            reopened.render_config.viewport_mode,
+            ViewportRenderMode::Raster
+        );
+        assert!((reopened.editor_camera.position - glam::Vec3::new(9.0, 5.5, 11.0)).length() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn viewport_picking_selects_non_physics_meshes_lights_and_cameras() {
+        let mut state = EngineState::new_empty(false);
+
+        // Mesh WITHOUT PhysicsComp
+        let mesh_id = state.scene.add_mesh(scene::create_cube(1.0));
+        let mat_id = state.scene.add_material(engine_core::DisneyMaterial::default());
+        let bare_cube = state.scene.create_node("Cubo_Sem_Fisica", None);
+        if let Some(n) = state.scene.get_mut(bare_cube) {
+            n.local_transform = engine_core::Transform::from_position(glam::Vec3::new(0.0, 1.0, 0.0));
+            n.mesh_renderer = Some(scene::MeshRendererComp {
+                mesh_id,
+                material_id: mat_id,
+                cast_shadows: true,
+                dynamic_mesh: None,
+            });
+        }
+
+        // Light helper node
+        let light_id = state.scene.create_node("Luz_Teste", None);
+        if let Some(n) = state.scene.get_mut(light_id) {
+            n.local_transform = engine_core::Transform::from_position(glam::Vec3::new(5.0, 2.0, 0.0));
+            n.light = Some(engine_core::LightData::default());
+        }
+
+        // Camera helper node
+        let cam_id = state.scene.create_node("Cam_Teste", None);
+        if let Some(n) = state.scene.get_mut(cam_id) {
+            n.local_transform = engine_core::Transform::from_position(glam::Vec3::new(-5.0, 2.0, 0.0));
+            n.camera = Some(scene::CameraComp::default());
+        }
+
+        state.scene.propagate_transforms();
+        state.physics.sync_from_scene(&state.scene);
+
+        let r_mesh = engine_core::Ray::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::NEG_Z);
+        assert_eq!(
+            state.pick_entity_from_ray(r_mesh, 100.0).map(|h| h.0),
+            Some(bare_cube)
+        );
+        let r_light = engine_core::Ray::new(glam::Vec3::new(5.0, 2.0, 5.0), glam::Vec3::NEG_Z);
+        assert_eq!(
+            state.pick_entity_from_ray(r_light, 100.0).map(|h| h.0),
+            Some(light_id)
+        );
+        let r_cam = engine_core::Ray::new(glam::Vec3::new(-5.0, 2.0, 5.0), glam::Vec3::NEG_Z);
+        assert_eq!(
+            state.pick_entity_from_ray(r_cam, 100.0).map(|h| h.0),
+            Some(cam_id)
+        );
+    }
+
+    #[test]
+    fn camera_is_script_driven_scene_object_and_culls_obstructing_objects() {
+        let mut state = EngineState::new(false);
+        let cam_id = state
+            .main_camera_entity()
+            .expect("World 1-1 must include a Camera_Principal object");
+        assert!(state.scene.get(cam_id).unwrap().script.is_some());
+
+        let marco_pos = state.scene.world_position(state.active_character);
+        // Place a tall blocker directly between the camera (behind +Z) and Marco.
+        let wall_mesh = state
+            .scene
+            .add_mesh(scene::create_box(glam::Vec3::new(1.5, 2.0, 0.2)));
+        let wall_mat = state.scene.add_material(engine_core::DisneyMaterial::default());
+        let wall_id = state.scene.create_node("Parede_Obstrutora", None);
+        if let Some(n) = state.scene.get_mut(wall_id) {
+            n.local_transform =
+                engine_core::Transform::from_position(marco_pos + glam::Vec3::new(0.2, 1.5, 2.2));
+            n.mesh_renderer = Some(scene::MeshRendererComp {
+                mesh_id: wall_mesh,
+                material_id: wall_mat,
+                cast_shadows: true,
+                dynamic_mesh: None,
+            });
+        }
+        state.scene.propagate_transforms();
+
+        state.enter_play_mode();
+        let cam_pos_0 = state.scene.world_position(cam_id);
+        state.input.begin_frame();
+        state.input.on_mouse_button(engine_core::MouseButton::Right, true);
+        state.input.on_mouse_delta(120.0, -25.0);
+        for _ in 0..8 {
+            state.step_simulation(1.0 / 60.0);
+        }
+        let cam_pos_1 = state.scene.world_position(cam_id);
+        assert!(
+            state
+                .console
+                .entries()
+                .iter()
+                .all(|e| e.level != scripting::LogLevel::Error),
+            "camera script must run with zero errors: {:?}",
+            state.console.entries()
+        );
+        assert!(
+            (cam_pos_1 - cam_pos_0).length() > 0.1,
+            "script-driven camera should orbit when RMB+mouse delta is applied"
+        );
+
+        // Now step back with neutral yaw so the wall sits squarely in the sightline again.
+        state.exit_play_mode();
+        state.input.on_mouse_button(engine_core::MouseButton::Right, false);
+        state.enter_play_mode();
+        assert!(
+            state.camera_culled_entities.contains(&wall_id),
+            "obstructing wall between camera and character must be culled: {:?}",
+            state.camera_culled_entities
+        );
+        assert!(
+            !state.camera_culled_entities.contains(&state.active_character),
+            "active character must never be culled"
+        );
+        state.exit_play_mode();
+        assert!(state.camera_culled_entities.is_empty());
+    }
+
+    #[test]
+    fn deadspace_station_builds_valid_scene_and_opens_as_example_project() {
+        let mut console = ConsoleLog::new();
+        let info = crate::deadspace::build_deadspace_scene(&mut console);
+        assert!(info.scene.nodes().len() > 25);
+        assert!(info.scene.get(info.aegis_id).is_some());
+        assert!(info.scene.get(info.camera_id).is_some());
+        assert!(info.scene.get(info.reactor_core_id).is_some());
+        assert!(
+            info.scene.find_by_name("Capacete_Danificado_Hero").is_some(),
+            "Khronos DamagedHelmet.glb must be imported into USG Acheron"
+        );
+        for mesh in &info.scene.meshes {
+            assert!(mesh.aabb.is_valid(), "invalid AABB on mesh '{}'", mesh.name);
+        }
     }
 }

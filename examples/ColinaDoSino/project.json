@@ -3,5 +3,49 @@
   "version": "0.1.0",
   "default_preset": "World1_1",
   "default_scene": "assets/Scenes/colina_do_sino_1_1.scene.json",
-  "description": "Projeto de exemplo completo com Fase 1-1 (Marco, inimigos, blocos e power-ups), Pátio Prismático, materiais PBR Disney, relíquia GLB e scripts Rhai."
+  "description": "Projeto de exemplo completo com Fase 1-1 (Marco, inimigos, blocos e power-ups), Pátio Prismático, materiais PBR Disney, relíquia GLB e scripts Rhai.",
+  "render_config": {
+    "viewport_mode": "Raster",
+    "play_mode_use_pathtracer": true,
+    "play_window_width": 1280,
+    "play_window_height": 720,
+    "integrator": "ReStirPT",
+    "max_bounces": 4,
+    "spp_per_frame": 16,
+    "resolution_scale": 0.65,
+    "restir_temporal": true,
+    "restir_spatial": true,
+    "restir_m_cap": 35,
+    "restir_spatial_taps": 8,
+    "restir_spatial_radius": 39.0,
+    "enable_denoiser": true,
+    "denoiser_mode": "OptixAi",
+    "denoise_iterations": 8,
+    "progressive_accumulate": true,
+    "russian_roulette": true,
+    "firefly_clamp": 20.0,
+    "exposure": 1.0,
+    "tonemap": "AgX",
+    "sun_elevation_deg": 38.0,
+    "sun_azimuth_deg": 132.0,
+    "sun_intensity": 5.5,
+    "sky_intensity": 0.75,
+    "dof_aperture": 0.0,
+    "dof_focus_dist": 6.0
+  },
+  "editor_camera": {
+    "position": [
+      9.577757,
+      5.170427,
+      21.520712
+    ],
+    "yaw": 0.66499996,
+    "pitch": -0.21734607,
+    "fov_y_rad": 0.87266463,
+    "move_speed": 6.0,
+    "orbit_distance": 14.499999,
+    "sensitivity": 0.003,
+    "near": 0.05,
+    "far": 500.0
+  }
 }

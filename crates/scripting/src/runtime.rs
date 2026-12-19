@@ -202,6 +202,22 @@ impl ScriptRuntime {
         frame_ctx: &ScriptFrameContext,
         console: &mut ConsoleLog,
     ) -> Vec<ScriptCommand> {
+        self.tick_filtered(scene, input, time, dt, frame_ctx, console, |_| true)
+    }
+
+    /// Executes enabled scripts matching `filter` across `scene` for one frame while still
+    /// populating the full entity snapshot for cross-entity queries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_filtered(
+        &mut self,
+        scene: &SceneGraph,
+        input: &InputState,
+        time: f32,
+        dt: f32,
+        frame_ctx: &ScriptFrameContext,
+        console: &mut ConsoleLog,
+        filter: impl Fn(&scene::SceneNode) -> bool,
+    ) -> Vec<ScriptCommand> {
         self.prune_removed_scripts(scene);
 
         let mut entity_ids: Vec<EntityId> = scene.nodes().keys().copied().collect();
@@ -259,7 +275,7 @@ impl ScriptRuntime {
             let Some(script_comp) = node.script.as_ref() else {
                 continue;
             };
-            if !script_comp.enabled {
+            if !script_comp.enabled || !filter(node) {
                 continue;
             }
 
@@ -662,6 +678,78 @@ fn register_api(engine: &mut Engine, bridge: &Arc<Mutex<FrameBridge>>) {
             let b = to_f64(b)?;
             let t = to_f64(t)?;
             Ok(a + (b - a) * t)
+        },
+    );
+
+    engine.register_fn(
+        "min",
+        |a: Dynamic, b: Dynamic| -> Result<f64, Box<EvalAltResult>> {
+            Ok(to_f64(a)?.min(to_f64(b)?))
+        },
+    );
+
+    engine.register_fn(
+        "max",
+        |a: Dynamic, b: Dynamic| -> Result<f64, Box<EvalAltResult>> {
+            Ok(to_f64(a)?.max(to_f64(b)?))
+        },
+    );
+
+    let b = Arc::clone(bridge);
+    engine.register_fn("mouse_delta_x", move || -> f64 {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input
+            .mouse_delta()
+            .x as f64
+    });
+
+    let b = Arc::clone(bridge);
+    engine.register_fn("mouse_delta_y", move || -> f64 {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input
+            .mouse_delta()
+            .y as f64
+    });
+
+    let b = Arc::clone(bridge);
+    engine.register_fn("scroll_delta", move || -> f64 {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input
+            .scroll_delta() as f64
+    });
+
+    let b = Arc::clone(bridge);
+    engine.register_fn("is_cursor_locked", move || -> bool {
+        b.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input
+            .is_cursor_locked()
+    });
+
+    let b = Arc::clone(bridge);
+    engine.register_fn(
+        "set_look_at",
+        move |x: Dynamic, y: Dynamic, z: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            let target = Vec3::new(to_f32(x)?, to_f32(y)?, to_f32(z)?);
+            b.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_command(|entity| ScriptCommand::SetLookAt { entity, target });
+            Ok(())
+        },
+    );
+
+    let b = Arc::clone(bridge);
+    engine.register_fn(
+        "set_camera_fov",
+        move |deg: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            let fov_deg = to_f32(deg)?;
+            b.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_command(|entity| ScriptCommand::SetCameraFov { entity, fov_deg });
+            Ok(())
         },
     );
 

@@ -1070,6 +1070,18 @@ pub fn build_world_1_1_scene(console: &mut ConsoleLog) -> World1_1Info {
         });
     }
 
+    // Main Script-Driven Third-Person Camera Object
+    let cam_id = scene.create_node("Camera_Principal", None);
+    if let Some(n) = scene.get_mut(cam_id) {
+        n.local_transform = Transform::from_position(Vec3::new(0.32, 3.0, 18.6));
+        n.camera = Some(scene::CameraComp::default());
+        n.script = Some(ScriptComp {
+            name: "third_person_camera".to_string(),
+            source: include_str!("../../../examples/ColinaDoSino/assets/scripts/third_person_camera.rhai").to_string(),
+            enabled: true,
+        });
+    }
+
     // Ambient Audio
     let ambient_id = scene.create_node("Audio_Ambiente_Fase", Some(root));
     if let Some(n) = scene.get_mut(ambient_id) {

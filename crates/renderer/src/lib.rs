@@ -10,9 +10,10 @@ pub mod pipelines;
 pub use engine_core;
 pub use scene;
 
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::{
@@ -28,6 +29,7 @@ use crate::bvh::{BlasData, build_blas, build_emissive_table, build_tlas, refit_b
 use crate::gpu_types::{
     AtrousParams, DIReservoir, FrameUniforms, GpuBvhNode, GpuEmissiveTri, GpuInstance, GpuLight,
     GpuMaterial, GpuTexRect, GpuVertex, PathReservoir, PrimaryHit, RasterSelectionUniform,
+    RestirPairParams,
 };
 use crate::pipelines::RendererPipelines;
 
@@ -119,6 +121,9 @@ struct RenderTargets {
     _di_prev: wgpu::Buffer,
     _pt_curr: wgpu::Buffer,
     _pt_prev: wgpu::Buffer,
+    _pt_duplication_map: wgpu::Buffer,
+    _pt_replay_queue: wgpu::Buffer,
+    _pt_replay_indirect_args: wgpu::Buffer,
 
     _gb_pos_depth: wgpu::Texture,
     gb_norm_rough: wgpu::Texture,
@@ -133,6 +138,10 @@ struct RenderTargets {
     _moments_b: wgpu::Texture,
     hdr_a: wgpu::Texture,
     hdr_b: wgpu::Texture,
+    _taa_a: wgpu::Texture,
+    _taa_b: wgpu::Texture,
+    _raster_msaa_tex: wgpu::Texture,
+    raster_msaa_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     display_tex: wgpu::Texture,
@@ -142,20 +151,125 @@ struct RenderTargets {
     pathtrace_bg: wgpu::BindGroup,
     restir_di_bg: wgpu::BindGroup,
     restir_pt_bg: wgpu::BindGroup,
+    restir_pt_pair_bg_forward: wgpu::BindGroup,
+    restir_pt_pair_bg_reverse: wgpu::BindGroup,
     accum_bg_0: wgpu::BindGroup,
     accum_bg_1: wgpu::BindGroup,
     atrous_bg_ab: Vec<wgpu::BindGroup>,
     atrous_bg_ba: Vec<wgpu::BindGroup>,
+    taa_bg_a_to_a: wgpu::BindGroup,
+    taa_bg_b_to_a: wgpu::BindGroup,
+    taa_bg_a_to_b: wgpu::BindGroup,
+    taa_bg_b_to_b: wgpu::BindGroup,
     tonemap_bg_a: wgpu::BindGroup,
     tonemap_bg_b: wgpu::BindGroup,
+    tonemap_bg_taa_a: wgpu::BindGroup,
+    tonemap_bg_taa_b: wgpu::BindGroup,
+}
+
+fn pairing_maps() -> &'static [u32] {
+    static MAPS: OnceLock<Vec<u32>> = OnceLock::new();
+    MAPS.get_or_init(|| {
+        const SIDE: i32 = 254;
+        const COUNT: usize = 12;
+        const PIXELS: usize = (SIDE * SIDE) as usize;
+        let mut packed = Vec::with_capacity(PIXELS * COUNT);
+        for map_id in 0..COUNT {
+            let mut seed = 0x9e37_79b9u32 ^ (map_id as u32).wrapping_mul(0x85eb_ca6b);
+            let mut order: Vec<usize> = (0..PIXELS).collect();
+            for i in (1..PIXELS).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                order.swap(i, (seed as usize) % (i + 1));
+            }
+            let mut partner = vec![usize::MAX; PIXELS];
+            let mut unmatched: Vec<usize> = (0..PIXELS).collect();
+            let mut unmatched_slot: Vec<usize> = (0..PIXELS).collect();
+            for &p in &order {
+                if partner[p] != usize::MAX { continue; }
+                let x = (p % SIDE as usize) as i32;
+                let y = (p / SIDE as usize) as i32;
+                let mut selected = None;
+                for _ in 0..96 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let dx = (seed % 49) as i32 - 24;
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let dy = (seed % 49) as i32 - 24;
+                    if dx == 0 && dy == 0 { continue; }
+                    let qx = (x + dx).rem_euclid(SIDE);
+                    let qy = (y + dy).rem_euclid(SIDE);
+                    let q = (qy * SIDE + qx) as usize;
+                    if partner[q] == usize::MAX { selected = Some(q); break; }
+                }
+                let q = selected.unwrap_or_else(|| {
+                    let start = (seed as usize) % unmatched.len();
+                    for offset in 0..unmatched.len().min(64) {
+                        let candidate = unmatched[(start + offset) % unmatched.len()];
+                        if candidate == p {
+                            continue;
+                        }
+                        let cx = (candidate % SIDE as usize) as i32;
+                        let cy = (candidate / SIDE as usize) as i32;
+                        let dx = (cx - x).rem_euclid(SIDE);
+                        let dy = (cy - y).rem_euclid(SIDE);
+                        let dx = if dx > SIDE / 2 { dx - SIDE } else { dx };
+                        let dy = if dy > SIDE / 2 { dy - SIDE } else { dy };
+                        if dx.abs() < SIDE / 2 && dy.abs() < SIDE / 2 {
+                            return candidate;
+                        }
+                    }
+                    // Self-pair keeps strict involution if no non-antipodal unmatched pixel remains.
+                    p
+                });
+                partner[p] = q;
+                partner[q] = p;
+                remove_unmatched_pair(p, &mut unmatched, &mut unmatched_slot);
+                remove_unmatched_pair(q, &mut unmatched, &mut unmatched_slot);
+            }
+            for (p, &q) in partner.iter().enumerate() {
+                let x = (p % SIDE as usize) as i32;
+                let y = (p / SIDE as usize) as i32;
+                let qx = (q % SIDE as usize) as i32;
+                let qy = (q / SIDE as usize) as i32;
+                let dx = (qx - x).rem_euclid(SIDE);
+                let dy = (qy - y).rem_euclid(SIDE);
+                let dx = if dx > SIDE / 2 { dx - SIDE } else { dx };
+                let dy = if dy > SIDE / 2 { dy - SIDE } else { dy };
+                debug_assert!(dx.abs() < SIDE / 2 && dy.abs() < SIDE / 2);
+                let dx = dx as i16;
+                let dy = dy as i16;
+                packed.push((dx as u16 as u32) | ((dy as u16 as u32) << 16));
+            }
+        }
+        packed
+    })
+}
+
+fn remove_unmatched_pair(pixel: usize, unmatched: &mut Vec<usize>, slots: &mut [usize]) {
+    let slot = slots[pixel];
+    if slot == usize::MAX { return; }
+    let last = unmatched.pop().expect("paired pixel must be in unmatched list");
+    if slot < unmatched.len() {
+        unmatched[slot] = last;
+        slots[last] = slot;
+    }
+    slots[pixel] = usize::MAX;
 }
 
 impl RenderTargets {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         pipelines: &RendererPipelines,
         frame_uniform_buf: &wgpu::Buffer,
+        queue: &wgpu::Queue,
         atrous_step_bufs: &[wgpu::Buffer],
+        restir_pair_params_buf: &wgpu::Buffer,
         width: u32,
         height: u32,
     ) -> Self {
@@ -185,6 +299,30 @@ impl RenderTargets {
             "pt_prev",
             pixel_count * size_of::<PathReservoir>() as u64,
         );
+        const PAIR_MAP_SIZE: u64 = 254;
+        const PAIR_MAP_COUNT: u64 = 12;
+        let pt_duplication_map = create_rw_storage_buf(
+            device,
+            "pt_duplication_map",
+            (pixel_count + PAIR_MAP_SIZE * PAIR_MAP_SIZE * PAIR_MAP_COUNT) * size_of::<u32>() as u64,
+        );
+        queue.write_buffer(
+            &pt_duplication_map,
+            pixel_count * size_of::<u32>() as u64,
+            bytemuck::cast_slice(pairing_maps()),
+        );
+        let pt_replay_queue = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt_replay_queue"),
+            size: (16 + pixel_count * 4 * size_of::<u32>() as u64).max(64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let pt_replay_indirect_args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt_replay_indirect_args"),
+            size: 12,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let (gb_pos_depth, gb_pos_view) = create_rgba32f_tex(device, "gb_pos_depth", width, height);
         let (gb_norm_rough, gb_norm_view) = create_rgba32f_tex(device, "gb_norm_rough", width, height);
@@ -203,6 +341,24 @@ impl RenderTargets {
         let (moments_b, moments_b_view) = create_rgba32f_tex(device, "moments_b", width, height);
         let (hdr_a, hdr_a_view) = create_rgba32f_tex(device, "hdr_a", width, height);
         let (hdr_b, hdr_b_view) = create_rgba32f_tex(device, "hdr_b", width, height);
+        let (taa_a, taa_a_view) = create_rgba32f_tex(device, "taa_a", width, height);
+        let (taa_b, taa_b_view) = create_rgba32f_tex(device, "taa_b", width, height);
+
+        let raster_msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raster_msaa_tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let raster_msaa_view = raster_msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raster_depth_tex"),
@@ -212,7 +368,7 @@ impl RenderTargets {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: 4,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -264,6 +420,15 @@ impl RenderTargets {
             ],
         });
 
+        let pair_params_entry = wgpu::BindGroupEntry {
+            binding: 11,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: restir_pair_params_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(size_of::<RestirPairParams>() as u64),
+            }),
+        };
+
         let restir_di_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("restir_di_bg"),
             layout: &pipelines.restir_bgl,
@@ -276,6 +441,11 @@ impl RenderTargets {
                 tex_entry(5, &gb_albedo_view),
                 tex_entry(6, &gb_motion_view),
                 tex_entry(7, &raw_view),
+                tex_entry(8, &prev_gb_pos_view),
+                tex_entry(9, &prev_gb_norm_view),
+                buf_entry(10, &pt_duplication_map),
+                pair_params_entry.clone(),
+                buf_entry(12, &pt_replay_queue),
             ],
         });
 
@@ -291,8 +461,37 @@ impl RenderTargets {
                 tex_entry(5, &gb_albedo_view),
                 tex_entry(6, &gb_motion_view),
                 tex_entry(7, &raw_view),
+                tex_entry(8, &prev_gb_pos_view),
+                tex_entry(9, &prev_gb_norm_view),
+                buf_entry(10, &pt_duplication_map),
+                pair_params_entry.clone(),
+                buf_entry(12, &pt_replay_queue),
             ],
         });
+
+        let make_restir_pt_pair_bg = |label: &str, input: &wgpu::Buffer, output: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.restir_bgl,
+                entries: &[
+                    buf_entry(0, &primary_hits),
+                    buf_entry(1, input),
+                    buf_entry(2, output),
+                    tex_entry(3, &gb_pos_view),
+                    tex_entry(4, &gb_norm_view),
+                    tex_entry(5, &gb_albedo_view),
+                    tex_entry(6, &gb_motion_view),
+                    tex_entry(7, &raw_view),
+                    tex_entry(8, &prev_gb_pos_view),
+                    tex_entry(9, &prev_gb_norm_view),
+                    buf_entry(10, &pt_duplication_map),
+                    pair_params_entry.clone(),
+                    buf_entry(12, &pt_replay_queue),
+                ],
+            })
+        };
+        let restir_pt_pair_bg_forward = make_restir_pt_pair_bg("restir_pt_pair_bg_forward", &pt_curr, &pt_prev);
+        let restir_pt_pair_bg_reverse = make_restir_pt_pair_bg("restir_pt_pair_bg_reverse", &pt_prev, &pt_curr);
 
         let make_denoise_bg = |label: &str,
                                step_buf: &wgpu::Buffer,
@@ -370,6 +569,27 @@ impl RenderTargets {
             ));
         }
 
+        let make_taa_bg = |label: &str,
+                           curr_view: &wgpu::TextureView,
+                           prev_view: &wgpu::TextureView,
+                           out_view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.taa_bgl,
+                entries: &[
+                    buf_entry(0, frame_uniform_buf),
+                    tex_entry(1, &gb_motion_view),
+                    tex_entry(2, curr_view),
+                    tex_entry(3, prev_view),
+                    tex_entry(4, out_view),
+                ],
+            })
+        };
+        let taa_bg_a_to_a = make_taa_bg("taa_a_to_a", &hdr_a_view, &taa_b_view, &taa_a_view);
+        let taa_bg_b_to_a = make_taa_bg("taa_b_to_a", &hdr_b_view, &taa_b_view, &taa_a_view);
+        let taa_bg_a_to_b = make_taa_bg("taa_a_to_b", &hdr_a_view, &taa_a_view, &taa_b_view);
+        let taa_bg_b_to_b = make_taa_bg("taa_b_to_b", &hdr_b_view, &taa_a_view, &taa_b_view);
+
         let tonemap_bg_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tonemap_bg_a"),
             layout: &pipelines.tonemap_bgl,
@@ -388,6 +608,24 @@ impl RenderTargets {
                 tex_entry(2, &display_view),
             ],
         });
+        let tonemap_bg_taa_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tonemap_bg_taa_a"),
+            layout: &pipelines.tonemap_bgl,
+            entries: &[
+                buf_entry(0, frame_uniform_buf),
+                tex_entry(1, &taa_a_view),
+                tex_entry(2, &display_view),
+            ],
+        });
+        let tonemap_bg_taa_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tonemap_bg_taa_b"),
+            layout: &pipelines.tonemap_bgl,
+            entries: &[
+                buf_entry(0, frame_uniform_buf),
+                tex_entry(1, &taa_b_view),
+                tex_entry(2, &display_view),
+            ],
+        });
 
         Self {
             width,
@@ -397,6 +635,9 @@ impl RenderTargets {
             _di_prev: di_prev,
             _pt_curr: pt_curr,
             _pt_prev: pt_prev,
+            _pt_duplication_map: pt_duplication_map,
+            _pt_replay_queue: pt_replay_queue,
+            _pt_replay_indirect_args: pt_replay_indirect_args,
             _gb_pos_depth: gb_pos_depth,
             gb_norm_rough,
             gb_albedo_metal,
@@ -410,6 +651,10 @@ impl RenderTargets {
             _moments_b: moments_b,
             hdr_a,
             hdr_b,
+            _taa_a: taa_a,
+            _taa_b: taa_b,
+            _raster_msaa_tex: raster_msaa_tex,
+            raster_msaa_view,
             _depth_tex: depth_tex,
             depth_view,
             display_tex,
@@ -418,12 +663,20 @@ impl RenderTargets {
             pathtrace_bg,
             restir_di_bg,
             restir_pt_bg,
+            restir_pt_pair_bg_forward,
+            restir_pt_pair_bg_reverse,
             accum_bg_0,
             accum_bg_1,
             atrous_bg_ab,
             atrous_bg_ba,
+            taa_bg_a_to_a,
+            taa_bg_b_to_a,
+            taa_bg_a_to_b,
+            taa_bg_b_to_b,
             tonemap_bg_a,
             tonemap_bg_b,
+            tonemap_bg_taa_a,
+            tonemap_bg_taa_b,
         }
     }
 }
@@ -439,6 +692,8 @@ pub struct PathTracerRenderer {
     frame_uniform_buf: wgpu::Buffer,
     raster_selection_buf: wgpu::Buffer,
     atrous_step_bufs: Vec<wgpu::Buffer>,
+    restir_pair_params_buf: wgpu::Buffer,
+    restir_pair_params_stride: u32,
 
     vertices_buf: GrowableBuffer,
     tri_indices_buf: GrowableBuffer,
@@ -469,6 +724,8 @@ pub struct PathTracerRenderer {
     raster_opaque_draws: Vec<(u32, u32)>,
     raster_transparent_draws: Vec<(u32, u32)>,
     selected_entity: Option<EntityId>,
+    hidden_entities: HashSet<EntityId>,
+    hidden_dirty: bool,
 
     // Counts & frame tracking
     tlas_root_count: u32,
@@ -476,6 +733,7 @@ pub struct PathTracerRenderer {
     frame_index: u32,
     accum_frames: u32,
     accum_ping_pong: bool,
+    taa_ping_pong: bool,
     history_valid: bool,
     last_camera: Option<CameraState>,
     last_config: Option<RenderConfig>,
@@ -501,9 +759,7 @@ impl GpuProfiler {
     const MAX_QUERIES: u32 = 32;
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        if std::env::var_os("PATHENGINE_PROFILE").is_none() {
-            return None;
-        }
+        std::env::var_os("PATHENGINE_PROFILE")?;
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
@@ -673,9 +929,9 @@ impl PathTracerRenderer {
         height: u32,
     ) -> Result<Self, String> {
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 12 {
+        if limits.max_storage_buffers_per_shader_stage < 14 {
             return Err(format!(
-                "Device max_storage_buffers_per_shader_stage ({}) is below required 12",
+                "Device max_storage_buffers_per_shader_stage ({}) is below required 14 for ReSTIR PT Enhanced",
                 limits.max_storage_buffers_per_shader_stage
             ));
         }
@@ -724,6 +980,23 @@ impl PathTracerRenderer {
             });
             queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
             atrous_step_bufs.push(buf);
+        }
+
+        let ubo_align = limits.min_uniform_buffer_offset_alignment.max(16);
+        let restir_pair_params_stride = (size_of::<RestirPairParams>() as u32).div_ceil(ubo_align) * ubo_align;
+        let restir_pair_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("restir_pair_params_buf"),
+            size: (restir_pair_params_stride as u64) * 12,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for i in 0..12u32 {
+            let p = RestirPairParams { map_id: i, _pad: [0; 3] };
+            queue.write_buffer(
+                &restir_pair_params_buf,
+                (i * restir_pair_params_stride) as u64,
+                bytemuck::bytes_of(&p),
+            );
         }
 
         let vertices_buf = GrowableBuffer::new::<GpuVertex>(
@@ -831,7 +1104,9 @@ impl PathTracerRenderer {
             &device,
             &pipelines,
             &frame_uniform_buf,
+            &queue,
             &atrous_step_bufs,
+            &restir_pair_params_buf,
             width,
             height,
         );
@@ -845,6 +1120,8 @@ impl PathTracerRenderer {
             frame_uniform_buf,
             raster_selection_buf,
             atrous_step_bufs,
+            restir_pair_params_buf,
+            restir_pair_params_stride,
             vertices_buf,
             tri_indices_buf,
             blas_nodes_buf,
@@ -870,11 +1147,14 @@ impl PathTracerRenderer {
             raster_opaque_draws: Vec::new(),
             raster_transparent_draws: Vec::new(),
             selected_entity: None,
+            hidden_entities: HashSet::new(),
+            hidden_dirty: false,
             tlas_root_count: 0,
             stats: RendererStats::default(),
             frame_index: 0,
             accum_frames: 0,
             accum_ping_pong: false,
+            taa_ping_pong: false,
             history_valid: false,
             last_camera: None,
             last_config: None,
@@ -896,7 +1176,9 @@ impl PathTracerRenderer {
             &self.device,
             &self.pipelines,
             &self.frame_uniform_buf,
+            &self.queue,
             &self.atrous_step_bufs,
+            &self.restir_pair_params_buf,
             width,
             height,
         );
@@ -914,10 +1196,20 @@ impl PathTracerRenderer {
         self.selected_entity = entity;
     }
 
+    /// Sets entities temporarily hidden from camera primary rays and rasterization
+    /// while remaining visible to shadow rays and indirect bounces.
+    pub fn set_hidden_entities(&mut self, hidden: &HashSet<EntityId>) {
+        if &self.hidden_entities != hidden {
+            self.hidden_entities = hidden.clone();
+            self.hidden_dirty = true;
+        }
+    }
+
     /// Synchronizes CPU [`SceneGraph`] meshes, materials, textures, lights, and BVHs with the GPU.
     pub fn sync_scene(&mut self, scene: &SceneGraph, dirty_meshes: &[MeshId], full_rebuild: bool) {
         let mut need_rebind = false;
-        let mut scene_changed = full_rebuild;
+        let mut scene_changed = full_rebuild || self.hidden_dirty;
+        self.hidden_dirty = false;
 
         // Detect whether topology changed on any dirty mesh or mesh count changed.
         let mut need_full_meshes = full_rebuild || self.cached_meshes.len() != scene.meshes.len();
@@ -1166,6 +1458,8 @@ impl PathTracerRenderer {
                             })
                             .unwrap_or(0);
 
+                        let cam_visible = !self.hidden_entities.contains(&eid);
+                        let vis_flags = u32::from(mr.cast_shadows) | (u32::from(cam_visible) << 1);
                         gpu_instances.push(GpuInstance {
                             local_to_world: l2w.to_cols_array_2d(),
                             world_to_local: w2l.to_cols_array_2d(),
@@ -1179,7 +1473,7 @@ impl PathTracerRenderer {
                             ],
                             meta2: [
                                 (eid.0 >> 32) as u32,
-                                u32::from(mr.cast_shadows),
+                                vis_flags,
                                 is_emissive,
                                 mesh_idx as u32,
                             ],
@@ -1240,6 +1534,9 @@ impl PathTracerRenderer {
         self.raster_opaque_draws.clear();
         self.raster_transparent_draws.clear();
         for (inst_idx, inst) in gpu_instances.iter().enumerate() {
+            if (inst.meta2[1] & 2) == 0 {
+                continue;
+            }
             let mesh_idx = inst.meta2[3] as usize;
             let mat_idx = inst.meta[2] as usize;
             let is_transparent = scene
@@ -1368,7 +1665,10 @@ impl PathTracerRenderer {
         let denoiser_mode = config.effective_denoiser();
         let denoiser_enabled = denoiser_mode != DenoiserMode::Off;
 
-        let (jitter_x, jitter_y) = if config.progressive_accumulate || denoiser_enabled {
+        let (jitter_x, jitter_y) = if denoiser_enabled {
+            let j = (self.frame_index % 8) + 1;
+            (halton(j, 2) - 0.5, halton(j, 3) - 0.5)
+        } else if config.progressive_accumulate {
             (
                 halton(self.frame_index + 1, 2) - 0.5,
                 halton(self.frame_index + 1, 3) - 0.5,
@@ -1388,6 +1688,7 @@ impl PathTracerRenderer {
 
         let integrator_id = match config.integrator {
             IntegratorMode::ReStirPT => 0u32,
+            IntegratorMode::ReStirPTEnhanced => 4u32,
             IntegratorMode::ReStirDI => 1u32,
             IntegratorMode::PathTracingNEE => 2u32,
             IntegratorMode::PurePathTracing => 3u32,
@@ -1424,7 +1725,11 @@ impl PathTracerRenderer {
                 u32::from(config.restir_temporal),
                 u32::from(config.restir_spatial),
                 config.restir_spatial_taps,
-                config.denoise_iterations.clamp(1, MAX_ATROUS_ITERS as u32),
+                if denoiser_mode == DenoiserMode::Reblur {
+                    2u32
+                } else {
+                    config.denoise_iterations.clamp(1, MAX_ATROUS_ITERS as u32)
+                },
             ],
             pt_floats: [
                 config.restir_spatial_radius,
@@ -1474,9 +1779,9 @@ impl PathTracerRenderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("editor_raster_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.display_view,
+                        view: &self.targets.raster_msaa_view,
                         depth_slice: None,
-                        resolve_target: None,
+                        resolve_target: Some(&self.targets.display_view),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
@@ -1737,53 +2042,38 @@ impl PathTracerRenderer {
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
 
-                let iters = (config.denoise_iterations as usize).clamp(1, MAX_ATROUS_ITERS);
+                let iters = if denoiser_mode == DenoiserMode::Reblur {
+                    2
+                } else {
+                    (config.denoise_iterations as usize).clamp(1, MAX_ATROUS_ITERS)
+                };
                 for i in 0..iters {
                     let bg = if i % 2 == 0 {
                         &self.targets.atrous_bg_ab[i]
                     } else {
                         &self.targets.atrous_bg_ba[i]
                     };
-                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(format!("atrous_{i}")));
+                    let reblur = denoiser_mode == DenoiserMode::Reblur;
+                    let pass_label = if reblur { "reblur_blur" } else { "denoise_atrous" };
+                    let ts = self.profiler.as_mut().and_then(|p| {
+                        p.alloc_pass(if reblur {
+                            format!("reblur_{i}")
+                        } else {
+                            format!("atrous_{i}")
+                        })
+                    });
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("denoise_atrous"),
+                        label: Some(pass_label),
                         timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
                             query_set: &p.query_set,
                             beginning_of_pass_write_index: Some(b),
                             end_of_pass_write_index: Some(e),
                         }),
                     });
-                    pass.set_pipeline(&self.pipelines.denoise_atrous);
+                    pass.set_pipeline(if reblur { &self.pipelines.reblur_blur } else { &self.pipelines.denoise_atrous });
                     pass.set_bind_group(0, bg, &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                     final_hdr_is_b = !final_hdr_is_b;
-                }
-
-                // Preserve current frame G-buffer for next frame's temporal reprojection validation.
-                let copy_extent = wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                };
-                for (src_tex, dst_tex) in [
-                    (&self.targets._gb_pos_depth, &self.targets.prev_gb_pos_depth),
-                    (&self.targets.gb_norm_rough, &self.targets.prev_gb_norm_rough),
-                ] {
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: src_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: dst_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        copy_extent,
-                    );
                 }
             } else {
                 let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("accum_progressive"));
@@ -1806,10 +2096,70 @@ impl PathTracerRenderer {
             }
         }
 
+        // Always preserve current frame G-buffer for next frame's temporal ReSTIR & denoiser validation.
+        {
+            let copy_extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            for (src_tex, dst_tex) in [
+                (&self.targets._gb_pos_depth, &self.targets.prev_gb_pos_depth),
+                (&self.targets.gb_norm_rough, &self.targets.prev_gb_norm_rough),
+            ] {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: src_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: dst_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    copy_extent,
+                );
+            }
+        }
+
         self.accum_ping_pong = !self.accum_ping_pong;
 
+        // 3.5 Temporal Anti-Aliasing (TAA) resolve after denoiser remodulation
+        let use_taa = denoiser_mode != DenoiserMode::Off;
+        let taa_out_is_b = self.taa_ping_pong;
+        if use_taa {
+            let taa_bg = match (final_hdr_is_b, taa_out_is_b) {
+                (false, false) => &self.targets.taa_bg_a_to_a,
+                (true, false) => &self.targets.taa_bg_b_to_a,
+                (false, true) => &self.targets.taa_bg_a_to_b,
+                (true, true) => &self.targets.taa_bg_b_to_b,
+            };
+            let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("taa"));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("taa_pass"),
+                timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                    query_set: &p.query_set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: Some(e),
+                }),
+            });
+            pass.set_pipeline(&self.pipelines.taa_resolve);
+            pass.set_bind_group(0, taa_bg, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            self.taa_ping_pong = !self.taa_ping_pong;
+        }
+
         // 4. Tone mapping pass
-        let tonemap_bg = if final_hdr_is_b {
+        let tonemap_bg = if use_taa {
+            if taa_out_is_b {
+                &self.targets.tonemap_bg_taa_b
+            } else {
+                &self.targets.tonemap_bg_taa_a
+            }
+        } else if final_hdr_is_b {
             &self.targets.tonemap_bg_b
         } else {
             &self.targets.tonemap_bg_a
@@ -1929,15 +2279,36 @@ impl PathTracerRenderer {
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &self.scene_bg, &[]);
-                    pass.set_bind_group(1, &self.targets.restir_di_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_di_bg, &[0]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
             }
-            IntegratorMode::ReStirPT => {
+            IntegratorMode::ReStirPT | IntegratorMode::ReStirPTEnhanced => {
+                let is_enhanced = config.integrator == IntegratorMode::ReStirPTEnhanced;
+                let taps = if is_enhanced && config.restir_spatial {
+                    config.restir_spatial_taps.min(12)
+                } else {
+                    0
+                };
+                if is_enhanced {
+                    encoder.clear_buffer(&self.targets._pt_replay_queue, 0, Some(4));
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("restir_pt_duplication_map"));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir_pt_duplication_map"),
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                    pass.set_pipeline(&self.pipelines.restir_pt_duplication_map);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[0]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
                 for (label, pipeline) in [
                     ("restir_pt_initial", &self.pipelines.restir_pt_initial),
                     ("restir_pt_temporal", &self.pipelines.restir_pt_temporal),
-                    ("restir_pt_spatial_shade", &self.pipelines.restir_pt_spatial_shade),
                 ] {
                     let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(label));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1950,7 +2321,116 @@ impl PathTracerRenderer {
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &self.scene_bg, &[]);
-                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[0]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+                if is_enhanced && taps > 0 {
+                    // Temporal reuse has consumed the duplication confidence.
+                    // Reuse its prefix as a per-pixel enqueue guard for the
+                    // serialized spatial pair passes.
+                    encoder.clear_buffer(
+                        &self.targets._pt_duplication_map,
+                        0,
+                        Some(
+                            (self.targets.width as u64)
+                                * (self.targets.height as u64)
+                                * size_of::<u32>() as u64,
+                        ),
+                    );
+                }
+                if is_enhanced {
+                    for pair_pass in 0..taps {
+                        let bind_group = if pair_pass % 2 == 0 {
+                            &self.targets.restir_pt_pair_bg_forward
+                        } else {
+                            &self.targets.restir_pt_pair_bg_reverse
+                        };
+                        let label = format!("restir_pt_spatial_pair_{pair_pass}");
+                        let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(&label));
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some(&label),
+                            timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                                query_set: &p.query_set,
+                                beginning_of_pass_write_index: Some(b),
+                                end_of_pass_write_index: Some(e),
+                            }),
+                        });
+                        pass.set_pipeline(&self.pipelines.restir_pt_spatial_pair);
+                        pass.set_bind_group(0, &self.scene_bg, &[]);
+                        let offset = pair_pass * self.restir_pair_params_stride;
+                        pass.set_bind_group(1, bind_group, &[offset]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("restir_pt_finalize_replay_queue"));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir_pt_finalize_replay_queue"),
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                    pass.set_pipeline(&self.pipelines.restir_pt_finalize_replay_queue);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[0]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                    drop(pass);
+                    encoder.copy_buffer_to_buffer(
+                        &self.targets._pt_replay_queue,
+                        4,
+                        &self.targets._pt_replay_indirect_args,
+                        0,
+                        12,
+                    );
+
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("restir_pt_random_replay"));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir_pt_random_replay"),
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                    pass.set_pipeline(&self.pipelines.restir_pt_random_replay);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    let replay_bg = if taps % 2 == 1 {
+                        &self.targets.restir_pt_pair_bg_forward
+                    } else {
+                        &self.targets.restir_pt_pair_bg_reverse
+                    };
+                    pass.set_bind_group(1, replay_bg, &[0]);
+                    pass.dispatch_workgroups_indirect(&self.targets._pt_replay_indirect_args, 0);
+                }
+                if is_enhanced && taps % 2 == 1 {
+                    let label = "restir_pt_spatial_pair_copy";
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass(label));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                    pass.set_pipeline(&self.pipelines.restir_pt_spatial_pair_copy);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_pair_bg_reverse, &[0]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+                {
+                    let ts = self.profiler.as_mut().and_then(|p| p.alloc_pass("restir_pt_spatial_shade"));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("restir_pt_spatial_shade"),
+                        timestamp_writes: ts.zip(self.profiler.as_ref()).map(|((b, e), p)| wgpu::ComputePassTimestampWrites {
+                            query_set: &p.query_set,
+                            beginning_of_pass_write_index: Some(b),
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                    pass.set_pipeline(&self.pipelines.restir_pt_spatial_shade);
+                    pass.set_bind_group(0, &self.scene_bg, &[]);
+                    pass.set_bind_group(1, &self.targets.restir_pt_bg, &[0]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
             }
@@ -2390,6 +2870,7 @@ mod tests {
             IntegratorMode::PathTracingNEE,
             IntegratorMode::ReStirDI,
             IntegratorMode::ReStirPT,
+            IntegratorMode::ReStirPTEnhanced,
             IntegratorMode::PurePathTracing,
         ] {
             renderer.reset_accumulation();
@@ -2444,10 +2925,11 @@ mod tests {
             );
         }
 
-        // Verify PathTracingNEE, ReSTIRDI, and ReSTIRPT agree closely in average brightness.
+        // Verify PathTracingNEE, ReSTIRDI, ReSTIRPT, and ReStirPTEnhanced agree in average brightness.
         let nee_mean = mean_lumas[0].1;
         let di_mean = mean_lumas[1].1;
         let pt_mean = mean_lumas[2].1;
+        let pte_mean = mean_lumas[3].1;
         assert!(
             (di_mean - nee_mean).abs() / nee_mean.max(1.0) < 0.45,
             "ReSTIR-DI mean ({di_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
@@ -2456,6 +2938,75 @@ mod tests {
             (pt_mean - nee_mean).abs() / nee_mean.max(1.0) < 0.45,
             "ReSTIR-PT mean ({pt_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
         );
+        assert!(
+            pte_mean >= nee_mean * 0.45 && pte_mean <= nee_mean * 2.2,
+            "ReSTIR-PT Enhanced mean ({pte_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
+        );
+
+        // Also smoke-test ReSTIR-PT Enhanced with the REBLUR-inspired denoiser.
+        renderer.reset_accumulation();
+        let reblur_cfg = RenderConfig {
+            integrator: IntegratorMode::ReStirPTEnhanced,
+            max_bounces: 4,
+            spp_per_frame: 1,
+            enable_denoiser: true,
+            denoiser_mode: DenoiserMode::Reblur,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let mut encoder = renderer
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test_reblur_frame"),
+                });
+            renderer.render_frame(&mut encoder, &camera, &camera, &reblur_cfg);
+            renderer.queue().submit(Some(encoder.finish()));
+        }
+        let (_, _, rgba_reblur) = renderer.readback_rgba8().expect("readback reblur");
+        let sum_reblur: u64 = rgba_reblur
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| (px[0] as u64 + px[1] as u64 + px[2] as u64) / 3)
+            .sum();
+        let reblur_mean = sum_reblur as f64 / (128.0 * 128.0);
+        assert!(
+            reblur_mean >= nee_mean * 0.45 && reblur_mean <= nee_mean * 2.2,
+            "ReSTIR-PT Enhanced + REBLUR mean ({reblur_mean:.2}) diverged from PathTracingNEE ({nee_mean:.2})"
+        );
+    }
+
+    #[test]
+    fn pairing_maps_are_strict_involutions() {
+        const SIDE: i32 = 254;
+        const PIXELS: usize = (SIDE * SIDE) as usize;
+        let maps = pairing_maps();
+        assert_eq!(maps.len(), 12 * PIXELS);
+        for map_id in 0..12 {
+            let base = map_id * PIXELS;
+            for p in 0..PIXELS {
+                let packed = maps[base + p];
+                let dx = (packed as u16) as i16 as i32;
+                let dy = ((packed >> 16) as u16) as i16 as i32;
+                assert!(
+                    dx.abs() < SIDE / 2 && dy.abs() < SIDE / 2,
+                    "map {map_id} pixel {p} has antipodal offset ({dx}, {dy})"
+                );
+                let x = (p as i32) % SIDE;
+                let y = (p as i32) / SIDE;
+                let qx = (x + dx).rem_euclid(SIDE);
+                let qy = (y + dy).rem_euclid(SIDE);
+                let q = (qy * SIDE + qx) as usize;
+                let q_packed = maps[base + q];
+                let qdx = (q_packed as u16) as i16 as i32;
+                let qdy = ((q_packed >> 16) as u16) as i16 as i32;
+                assert_eq!(
+                    (qdx, qdy),
+                    (-dx, -dy),
+                    "map {map_id} pixel {p} ({x},{y}) -> {q} ({qx},{qy}) broke involution: ({dx},{dy}) vs ({qdx},{qdy})"
+                );
+            }
+        }
     }
 
     #[test]

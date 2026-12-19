@@ -15,7 +15,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode as WinitKey, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes};
 
 use crate::asset_manager::{
     ensure_project_folders_in, import_any_asset, set_active_project_dir,
@@ -24,7 +24,7 @@ use crate::cli::{CliArgs, CliCharacter, CliScene};
 use crate::engine_state::{EngineState, ProjectManifest};
 use crate::material_editor::ensure_starter_materials_in;
 use crate::showcase::build_showcase_scene;
-use crate::ui::{configure_studio_theme, draw_play_window_ui, draw_studio_ui, StudioUiState};
+use crate::ui::{configure_studio_theme, draw_studio_ui, StudioUiState};
 use crate::world1_1::build_world_1_1_scene;
 
 /// Runs headless rendering of the requested built-in scene and writes the PNG screenshot.
@@ -96,6 +96,19 @@ pub fn run_headless_screenshot(args: &CliArgs) -> Result<(), String> {
             };
             (info.scene, cam)
         }
+        CliScene::DeadSpace => {
+            let info = crate::deadspace::build_deadspace_scene(&mut console);
+            let cam = CameraState {
+                position: Vec3::new(0.42, 2.15, 9.35),
+                target: Vec3::new(0.0, 1.55, -7.5),
+                up: Vec3::Y,
+                fov_y_rad: 50.0_f32.to_radians(),
+                aspect,
+                near: 0.05,
+                far: 200.0,
+            };
+            (info.scene, cam)
+        }
     };
 
     // Settle physics & initial idle character skinning for 1 frame cleanly.
@@ -106,7 +119,7 @@ pub fn run_headless_screenshot(args: &CliArgs) -> Result<(), String> {
     scene.propagate_transforms();
     scene.sync_prev_transforms();
 
-    let config = RenderConfig {
+    let mut config = RenderConfig {
         viewport_mode: args.viewport_mode,
         integrator: args.integrator,
         enable_denoiser: args.denoiser,
@@ -115,6 +128,9 @@ pub fn run_headless_screenshot(args: &CliArgs) -> Result<(), String> {
         progressive_accumulate: true,
         ..RenderConfig::default()
     };
+    if args.scene == CliScene::DeadSpace {
+        crate::engine_state::ScenePreset::DeadSpaceStation.recommended_render_lighting(&mut config);
+    }
 
     let mut renderer = PathTracerRenderer::new_headless(args.width, args.height)?;
     renderer.sync_scene(&scene, &[], true);
@@ -204,6 +220,17 @@ pub fn export_example_project(dir: &std::path::Path) -> Result<(), String> {
             "Projeto de exemplo completo com Fase 1-1 (Marco, inimigos, blocos e power-ups), Pátio Prismático, materiais PBR Disney, relíquia GLB e scripts Rhai."
                 .to_string(),
         ),
+        render_config: Some(RenderConfig {
+            viewport_mode: ViewportRenderMode::Raster,
+            ..RenderConfig::default()
+        }),
+        editor_camera: Some(animation::EditorCamera {
+            position: Vec3::new(1.5, 4.1, 18.6),
+            yaw: 0.08,
+            pitch: (-14.0_f32).to_radians(),
+            orbit_distance: 8.5,
+            ..animation::EditorCamera::default()
+        }),
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
@@ -222,6 +249,59 @@ pub fn export_example_project(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Exports the Dead Space sci-fi example project (**USG Acheron**) into `dir`.
+pub fn export_deadspace_example_project(dir: &std::path::Path) -> Result<(), String> {
+    let assets_dir = dir.join("assets");
+    ensure_project_folders_in(&assets_dir);
+    ensure_starter_materials_in(&assets_dir.join("Materials"));
+
+    let mut console = ConsoleLog::new();
+    let info = crate::deadspace::build_deadspace_scene(&mut console);
+
+    let scenes_dir = assets_dir.join("Scenes");
+    std::fs::create_dir_all(&scenes_dir)
+        .map_err(|e| format!("Falha ao criar '{}': {e}", scenes_dir.display()))?;
+    let scene_path = scenes_dir.join("usg_acheron_deck.scene.json");
+    scene::save_scene_json_compact(&info.scene, &scene_path)?;
+
+    let mut rc = RenderConfig {
+        viewport_mode: ViewportRenderMode::Raster,
+        ..RenderConfig::default()
+    };
+    crate::engine_state::ScenePreset::DeadSpaceStation.recommended_render_lighting(&mut rc);
+
+    let manifest = ProjectManifest {
+        name: "USG Acheron — Deck de Engenharia".to_string(),
+        version: "0.1.0".to_string(),
+        default_preset: Some("DeadSpaceStation".to_string()),
+        default_scene: Some("assets/Scenes/usg_acheron_deck.scene.json".to_string()),
+        description: Some(
+            "Cena futurista industrial realista (estilo Dead Space) com assets CC0 Poly Haven, Khronos DamagedHelmet, câmara de bio-criogenia, reator de singularidade e janela para o espaço profundo."
+                .to_string(),
+        ),
+        render_config: Some(rc),
+        editor_camera: Some(animation::EditorCamera {
+            position: Vec3::new(0.42, 2.20, 9.40),
+            yaw: 0.025,
+            pitch: (-3.0_f32).to_radians(),
+            orbit_distance: 12.0,
+            ..animation::EditorCamera::default()
+        }),
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Falha ao serializar project.json: {e}"))?;
+    std::fs::write(dir.join("project.json"), manifest_json)
+        .map_err(|e| format!("Falha ao salvar project.json: {e}"))?;
+
+    let mb = std::fs::metadata(&scene_path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    println!(
+        "[Export] USG Acheron exportado em '{}' (usg_acheron_deck: {:.2} MB)",
+        dir.display(),
+        mb
+    );
+    Ok(())
+}
+
 /// Launches the windowed PathGame Studio interactive editor & runtime.
 pub fn run_studio_app() -> Result<(), String> {
     let event_loop =
@@ -235,9 +315,6 @@ pub fn run_studio_app() -> Result<(), String> {
 }
 
 struct GpuContext {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    surface_format: wgpu::TextureFormat,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -250,23 +327,10 @@ struct GpuContext {
     viewport_tex_id: egui::TextureId,
 }
 
-struct PlayWindowContext {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
-    path_tracer: PathTracerRenderer,
-    egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
-    viewport_tex_id: egui::TextureId,
-    last_configured_size: [u32; 2],
-}
-
 struct StudioApp {
     state: EngineState,
     ui_state: StudioUiState,
     gpu: Option<GpuContext>,
-    play_window: Option<PlayWindowContext>,
     last_frame_time: Instant,
     last_resize_time: Instant,
     pending_viewport_size: Option<[u32; 2]>,
@@ -288,7 +352,6 @@ impl StudioApp {
             state,
             ui_state,
             gpu: None,
-            play_window: None,
             last_frame_time: Instant::now(),
             last_resize_time: Instant::now(),
             pending_viewport_size: None,
@@ -413,9 +476,6 @@ impl StudioApp {
         );
 
         self.gpu = Some(GpuContext {
-            instance,
-            adapter,
-            surface_format,
             window,
             surface,
             surface_config,
@@ -432,113 +492,8 @@ impl StudioApp {
         Ok(())
     }
 
-    fn sync_play_window(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.play_mode {
-            let pw = self.state.render_config.play_window_width.clamp(320, 3840);
-            let ph = self.state.render_config.play_window_height.clamp(240, 2160);
-
-            if let Some(ref mut pw_ctx) = self.play_window {
-                if pw_ctx.last_configured_size != [pw, ph] {
-                    pw_ctx.last_configured_size = [pw, ph];
-                    let _ = pw_ctx
-                        .window
-                        .request_inner_size(LogicalSize::new(pw as f64, ph as f64));
-                }
-                return;
-            }
-
-            let Some(gpu) = &mut self.gpu else {
-                return;
-            };
-            let title = format!("PathGame — Play {pw}×{ph} (Path Tracer)");
-            let attrs = WindowAttributes::default()
-                .with_title(title)
-                .with_inner_size(LogicalSize::new(pw as f64, ph as f64))
-                .with_min_inner_size(LogicalSize::new(320.0, 240.0));
-            let Ok(window) = event_loop.create_window(attrs).map(Arc::new) else {
-                return;
-            };
-            let Ok(surface) = gpu.instance.create_surface(Arc::clone(&window)) else {
-                return;
-            };
-            let caps = surface.get_capabilities(&gpu.adapter);
-            let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
-                wgpu::PresentMode::AutoVsync
-            } else {
-                caps.present_modes[0]
-            };
-            let win_size = window.inner_size();
-            let surface_config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: gpu.surface_format,
-                color_space: wgpu::SurfaceColorSpace::Auto,
-                width: win_size.width.max(1),
-                height: win_size.height.max(1),
-                present_mode,
-                alpha_mode: caps.alpha_modes[0],
-                view_formats: vec![],
-                desired_maximum_frame_latency: 2,
-            };
-            surface.configure(&gpu.device, &surface_config);
-
-            let egui_ctx = egui::Context::default();
-            configure_studio_theme(&egui_ctx);
-            let egui_state = egui_winit::State::new(
-                egui_ctx.clone(),
-                egui::ViewportId::ROOT,
-                window.as_ref(),
-                Some(window.scale_factor() as f32),
-                window.theme(),
-                None,
-            );
-            let mut egui_renderer = egui_wgpu::Renderer::new(
-                &gpu.device,
-                gpu.surface_format,
-                egui_wgpu::RendererOptions::default(),
-            );
-            let Ok(mut play_path_tracer) = PathTracerRenderer::new_with_device(
-                Arc::clone(&gpu.device),
-                Arc::clone(&gpu.queue),
-                win_size.width.max(16),
-                win_size.height.max(16),
-            ) else {
-                return;
-            };
-            play_path_tracer.sync_scene(&self.state.scene, &[], true);
-            let viewport_tex_id = egui_renderer.register_native_texture(
-                &gpu.device,
-                play_path_tracer.output_texture_view(),
-                wgpu::FilterMode::Linear,
-            );
-
-            window.focus_window();
-            self.last_frame_time = Instant::now();
-            self.play_window = Some(PlayWindowContext {
-                window,
-                surface,
-                surface_config,
-                path_tracer: play_path_tracer,
-                egui_ctx,
-                egui_state,
-                egui_renderer,
-                viewport_tex_id,
-                last_configured_size: [pw, ph],
-            });
-        } else if self.play_window.take().is_some() {
-            self.apply_cursor_lock(false);
-            if let Some(gpu) = &self.gpu {
-                gpu.window.request_redraw();
-            }
-        }
-    }
-
     fn apply_cursor_lock(&mut self, locked: bool) {
-        let target_window = if let Some(pw) = &self.play_window {
-            Some(&pw.window)
-        } else {
-            self.gpu.as_ref().map(|g| &g.window)
-        };
-        let Some(win) = target_window else {
+        let Some(win) = self.gpu.as_ref().map(|g| &g.window) else {
             return;
         };
         if self.cursor_locked_active == locked {
@@ -564,18 +519,18 @@ impl StudioApp {
         }
     }
 
-    fn render_and_present_editor(&mut self) {
+    fn render_and_present(&mut self) {
         let now = Instant::now();
-        let playing_in_separate_win = self.state.play_mode && self.play_window.is_some();
+        let raw_dt = (now - self.last_frame_time).as_secs_f32();
+        self.last_frame_time = now;
+        let dt = raw_dt.clamp(0.0001, 0.05);
+        self.state.last_frame_ms = raw_dt * 1000.0;
 
-        if !playing_in_separate_win {
-            let raw_dt = (now - self.last_frame_time).as_secs_f32();
-            self.last_frame_time = now;
-            let dt = raw_dt.clamp(0.0001, 0.05);
-            self.state.last_frame_ms = raw_dt * 1000.0;
-
+        if self.state.play_mode {
+            let want_lock = self.state.cursor_grab_requested;
+            self.apply_cursor_lock(want_lock);
+        } else {
             self.apply_cursor_lock(false);
-
             let wants_kb_for_ui = self
                 .gpu
                 .as_ref()
@@ -591,18 +546,17 @@ impl StudioApp {
                     self.state.editor_camera.update(&self.state.input, dt);
                 }
             }
-
-            self.state.step_simulation(dt);
         }
 
-        let play_stats = self.play_window.as_ref().map(|pw| pw.path_tracer.stats());
+        self.state.step_simulation(dt);
+
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let rt_size = gpu.path_tracer.size();
-        let stats = play_stats.unwrap_or_else(|| gpu.path_tracer.stats());
+        let stats = gpu.path_tracer.stats();
         let adapter_name = gpu.path_tracer.adapter_name().to_string();
 
         let mut ui_out = Default::default();
@@ -627,72 +581,92 @@ impl StudioApp {
             self.last_window_title = desired_title;
         }
 
-        if !playing_in_separate_win {
-            if let Some(ndc) = ui_out.pick_ndc {
-                if !ui_out.gizmo_consumed_pointer {
-                    let cam = self.state.current_camera_state();
-                    let ray = cam.screen_ray(ndc[0], ndc[1]);
-                    if let Some((hit_entity, _, _)) =
-                        self.state.physics.raycast_pick_entity(ray, 200.0)
-                    {
-                        self.state.select_entity(Some(hit_entity));
-                    }
+        if self.state.play_mode {
+            if ui_out.viewport_clicked_in_play {
+                self.state.cursor_grab_requested = true;
+            }
+        } else if let Some(ndc) = ui_out.pick_ndc {
+            if !ui_out.gizmo_consumed_pointer {
+                let cam = self.state.current_camera_state();
+                let ray = cam.screen_ray(ndc[0], ndc[1]);
+                if let Some((hit_entity, _, _)) =
+                    self.state.pick_entity_from_ray(ray, 200.0)
+                {
+                    self.state.select_entity(Some(hit_entity));
                 }
             }
-            if let Some(shot_path) = ui_out.request_screenshot {
-                self.state.pending_screenshot_path = Some(shot_path);
+        }
+        if let Some(shot_path) = ui_out.request_screenshot {
+            self.state.pending_screenshot_path = Some(shot_path);
+        }
+
+        if ui_out.desired_render_size != [rt_size.0, rt_size.1] {
+            if self.pending_viewport_size != Some(ui_out.desired_render_size) {
+                self.pending_viewport_size = Some(ui_out.desired_render_size);
+                self.last_resize_time = now;
             }
-
-            if ui_out.desired_render_size != [rt_size.0, rt_size.1] {
-                if self.pending_viewport_size != Some(ui_out.desired_render_size) {
-                    self.pending_viewport_size = Some(ui_out.desired_render_size);
-                    self.last_resize_time = now;
+            let mouse_held = self.state.input.is_mouse_down(MouseButton::Left);
+            if !mouse_held || now.duration_since(self.last_resize_time).as_millis() >= 90 {
+                if let Some([rw, rh]) = self.pending_viewport_size.take() {
+                    gpu.path_tracer.resize(rw, rh);
+                    gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
+                        &gpu.device,
+                        gpu.path_tracer.output_texture_view(),
+                        wgpu::FilterMode::Linear,
+                        gpu.viewport_tex_id,
+                    );
                 }
-                let mouse_held = self.state.input.is_mouse_down(MouseButton::Left);
-                if !mouse_held || now.duration_since(self.last_resize_time).as_millis() >= 90 {
-                    if let Some([rw, rh]) = self.pending_viewport_size.take() {
-                        gpu.path_tracer.resize(rw, rh);
-                        gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
-                            &gpu.device,
-                            gpu.path_tracer.output_texture_view(),
-                            wgpu::FilterMode::Linear,
-                            gpu.viewport_tex_id,
-                        );
-                    }
-                }
-            } else {
-                self.pending_viewport_size = None;
             }
+        } else {
+            self.pending_viewport_size = None;
+        }
 
-            let dirty = std::mem::take(&mut self.state.dirty_meshes);
-            let full_rebuild = std::mem::take(&mut self.state.scene_needs_full_rebuild);
-            gpu.path_tracer
-                .sync_scene(&self.state.scene, &dirty, full_rebuild);
+        let dirty = std::mem::take(&mut self.state.dirty_meshes);
+        let full_rebuild = std::mem::take(&mut self.state.scene_needs_full_rebuild);
+        let empty_hidden = std::collections::HashSet::new();
+        gpu.path_tracer.set_hidden_entities(if self.state.play_mode {
+            &self.state.camera_culled_entities
+        } else {
+            &empty_hidden
+        });
+        gpu.path_tracer
+            .sync_scene(&self.state.scene, &dirty, full_rebuild);
 
-            gpu.path_tracer.set_selected_entity(self.state.selected_entity);
-            let curr_cam = self.state.current_camera_state();
-            let prev_cam = self.state.prev_camera_state;
-            let mut pt_encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("studio_editor_raster_encoder"),
-                });
-            let mut editor_cfg = self.state.render_config.clone();
-            editor_cfg.viewport_mode = ViewportRenderMode::Raster;
-            gpu.path_tracer
-                .render_frame(&mut pt_encoder, &curr_cam, &prev_cam, &editor_cfg);
-            gpu.queue.submit(Some(pt_encoder.finish()));
-            self.state.prev_camera_state = curr_cam;
-            self.state.scene.sync_prev_transforms();
+        gpu.path_tracer.set_selected_entity(if self.state.play_mode {
+            None
+        } else {
+            self.state.selected_entity
+        });
+        let curr_cam = self.state.current_camera_state();
+        let prev_cam = self.state.prev_camera_state;
+        let mut pt_encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(if self.state.play_mode {
+                    "studio_integrated_play_pathtracer_encoder"
+                } else {
+                    "studio_editor_raster_encoder"
+                }),
+            });
+        let mut frame_cfg = self.state.render_config.clone();
+        frame_cfg.viewport_mode = if self.state.play_mode {
+            ViewportRenderMode::PathTracer
+        } else {
+            ViewportRenderMode::Raster
+        };
+        gpu.path_tracer
+            .render_frame(&mut pt_encoder, &curr_cam, &prev_cam, &frame_cfg);
+        gpu.queue.submit(Some(pt_encoder.finish()));
+        self.state.prev_camera_state = curr_cam;
+        self.state.scene.sync_prev_transforms();
 
-            if let Some(path) = self.state.pending_screenshot_path.take() {
-                match gpu.path_tracer.readback_png(&path) {
-                    Ok(()) => self
-                        .state
-                        .console
-                        .info("Captura", format!("PNG salvo em '{}'.", path.display())),
-                    Err(err) => self.state.console.error("Captura", err),
-                }
+        if let Some(path) = self.state.pending_screenshot_path.take() {
+            match gpu.path_tracer.readback_png(&path) {
+                Ok(()) => self
+                    .state
+                    .console
+                    .info("Captura", format!("PNG salvo em '{}'.", path.display())),
+                Err(err) => self.state.console.error("Captura", err),
             }
         }
 
@@ -700,9 +674,7 @@ impl StudioApp {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                if !playing_in_separate_win {
-                    self.state.input.begin_frame();
-                }
+                self.state.input.begin_frame();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Outdated
@@ -714,9 +686,7 @@ impl StudioApp {
                     gpu.surface_config.height = sz.height;
                     gpu.surface.configure(&gpu.device, &gpu.surface_config);
                 }
-                if !playing_in_separate_win {
-                    self.state.input.begin_frame();
-                }
+                self.state.input.begin_frame();
                 return;
             }
         };
@@ -791,174 +761,6 @@ impl StudioApp {
             gpu.egui_renderer.free_texture(id);
         }
 
-        if !playing_in_separate_win {
-            self.state.input.begin_frame();
-        }
-    }
-
-    fn render_and_present_play_window(&mut self) {
-        if !self.state.play_mode {
-            return;
-        }
-        let now = Instant::now();
-        let raw_dt = (now - self.last_frame_time).as_secs_f32();
-        self.last_frame_time = now;
-        let dt = raw_dt.clamp(0.0001, 0.05);
-        self.state.last_frame_ms = raw_dt * 1000.0;
-
-        let want_lock = self.state.cursor_grab_requested;
-        self.apply_cursor_lock(want_lock);
-
-        self.state.step_simulation(dt);
-
-        let (Some(gpu), Some(pw)) = (self.gpu.as_mut(), self.play_window.as_mut()) else {
-            return;
-        };
-
-        let raw_input = pw.egui_state.take_egui_input(&pw.window);
-        let rt_size = pw.path_tracer.size();
-        let stats = pw.path_tracer.stats();
-
-        let mut desired_size = [rt_size.0, rt_size.1];
-        let mut clicked = false;
-        let full_output = pw.egui_ctx.run_ui(raw_input, |ui| {
-            let (ds, cl) = draw_play_window_ui(
-                ui,
-                &mut self.state,
-                pw.viewport_tex_id,
-                [rt_size.0, rt_size.1],
-                stats,
-            );
-            desired_size = ds;
-            clicked = cl;
-        });
-
-        if clicked {
-            self.state.cursor_grab_requested = true;
-        }
-
-        if desired_size != [rt_size.0, rt_size.1] {
-            pw.path_tracer.resize(desired_size[0], desired_size[1]);
-            pw.egui_renderer.update_egui_texture_from_wgpu_texture(
-                &gpu.device,
-                pw.path_tracer.output_texture_view(),
-                wgpu::FilterMode::Linear,
-                pw.viewport_tex_id,
-            );
-        }
-
-        let dirty = std::mem::take(&mut self.state.dirty_meshes);
-        let full_rebuild = std::mem::take(&mut self.state.scene_needs_full_rebuild);
-        pw.path_tracer
-            .sync_scene(&self.state.scene, &dirty, full_rebuild);
-
-        pw.path_tracer.set_selected_entity(None);
-        let curr_cam = self.state.current_camera_state();
-        let prev_cam = self.state.prev_camera_state;
-        let mut pt_encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("play_window_pathtracer_encoder"),
-            });
-        let mut play_cfg = self.state.render_config.clone();
-        play_cfg.viewport_mode = ViewportRenderMode::PathTracer;
-        pw.path_tracer
-            .render_frame(&mut pt_encoder, &curr_cam, &prev_cam, &play_cfg);
-        gpu.queue.submit(Some(pt_encoder.finish()));
-        self.state.prev_camera_state = curr_cam;
-        self.state.scene.sync_prev_transforms();
-
-        let surface_tex = match pw.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                self.state.input.begin_frame();
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Outdated
-            | wgpu::CurrentSurfaceTexture::Lost
-            | wgpu::CurrentSurfaceTexture::Validation => {
-                let sz = pw.window.inner_size();
-                if sz.width > 0 && sz.height > 0 {
-                    pw.surface_config.width = sz.width;
-                    pw.surface_config.height = sz.height;
-                    pw.surface.configure(&gpu.device, &pw.surface_config);
-                }
-                self.state.input.begin_frame();
-                return;
-            }
-        };
-
-        pw.egui_state
-            .handle_platform_output(&pw.window, full_output.platform_output);
-
-        let paint_jobs = pw
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
-        let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [pw.surface_config.width, pw.surface_config.height],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-
-        for (id, deltas) in &full_output.textures_delta.set {
-            for image_delta in deltas {
-                pw.egui_renderer
-                    .update_texture(&gpu.device, &gpu.queue, *id, image_delta);
-            }
-        }
-
-        let mut ui_encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("play_window_egui_encoder"),
-            });
-        let extra_cmds = pw.egui_renderer.update_buffers(
-            &gpu.device,
-            &gpu.queue,
-            &mut ui_encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
-
-        let surface_view = surface_tex
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        {
-            let rpass = ui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("play_window_egui_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &surface_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.04,
-                            g: 0.05,
-                            b: 0.07,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut rpass_static = rpass.forget_lifetime();
-            pw.egui_renderer
-                .render(&mut rpass_static, &paint_jobs, &screen_descriptor);
-        }
-
-        let mut all_cmds = extra_cmds;
-        all_cmds.push(ui_encoder.finish());
-        gpu.queue.submit(all_cmds);
-        gpu.queue.present(surface_tex);
-
-        for id in &full_output.textures_delta.free {
-            pw.egui_renderer.free_texture(id);
-        }
-
         self.state.input.begin_frame();
     }
 }
@@ -977,89 +779,9 @@ impl ApplicationHandler for StudioApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: WindowId,
+        _window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
-        let is_play_win = self
-            .play_window
-            .as_ref()
-            .is_some_and(|pw| pw.window.id() == window_id);
-
-        if is_play_win {
-            match &event {
-                WindowEvent::CloseRequested => {
-                    self.state.exit_play_mode();
-                    self.sync_play_window(event_loop);
-                    return;
-                }
-                WindowEvent::Resized(new_size) => {
-                    if let (Some(gpu), Some(pw)) = (&self.gpu, &mut self.play_window) {
-                        if new_size.width > 0 && new_size.height > 0 {
-                            pw.surface_config.width = new_size.width;
-                            pw.surface_config.height = new_size.height;
-                            pw.surface.configure(&gpu.device, &pw.surface_config);
-                        }
-                    }
-                }
-                WindowEvent::Focused(false) => {
-                    self.state.cursor_grab_requested = false;
-                    self.apply_cursor_lock(false);
-                }
-                _ => {}
-            }
-
-            let mut egui_consumed = false;
-            if !self.cursor_locked_active {
-                if let Some(pw) = &mut self.play_window {
-                    let resp = pw.egui_state.on_window_event(&pw.window, &event);
-                    egui_consumed = resp.consumed;
-                }
-            }
-
-            match event {
-                WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                    if let PhysicalKey::Code(winit_key) = key_ev.physical_key {
-                        if let Some(mapped) = map_winit_key(winit_key) {
-                            let pressed = key_ev.state == ElementState::Pressed;
-                            if pressed && mapped == KeyCode::F5 && !key_ev.repeat {
-                                self.state.toggle_play_mode();
-                                self.sync_play_window(event_loop);
-                                return;
-                            }
-                            if self.cursor_locked_active || !pressed || self.state.play_mode || !egui_consumed {
-                                self.state.input.on_key(mapped, pressed);
-                            }
-                        }
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    if let Some(mapped_btn) = map_winit_mouse_button(button) {
-                        let pressed = state == ElementState::Pressed;
-                        if self.cursor_locked_active || !pressed || !egui_consumed {
-                            self.state.input.on_mouse_button(mapped_btn, pressed);
-                        }
-                    }
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    self.state
-                        .input
-                        .on_cursor_moved(position.x as f32, position.y as f32);
-                }
-                WindowEvent::MouseWheel { delta, .. } => {
-                    let dy = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 32.0,
-                    };
-                    self.state.input.on_scroll(dy);
-                }
-                WindowEvent::RedrawRequested => {
-                    self.render_and_present_play_window();
-                }
-                _ => {}
-            }
-            return;
-        }
-
         match &event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
@@ -1083,7 +805,7 @@ impl ApplicationHandler for StudioApp {
                     Err(err) => self.state.console.error("Assets", err),
                 }
             }
-            WindowEvent::Focused(false) if !self.state.play_mode => {
+            WindowEvent::Focused(false) => {
                 self.state.cursor_grab_requested = false;
                 self.apply_cursor_lock(false);
             }
@@ -1107,12 +829,9 @@ impl ApplicationHandler for StudioApp {
                         let pressed = key_ev.state == ElementState::Pressed;
                         if pressed && mapped == KeyCode::F5 && !key_ev.repeat {
                             self.state.toggle_play_mode();
-                            self.sync_play_window(event_loop);
                             return;
                         }
-                        let allow_key =
-                            !self.state.play_mode && (!pressed || !egui_consumed);
-                        if allow_key {
+                        if self.cursor_locked_active || !pressed || !egui_consumed {
                             self.state.input.on_key(mapped, pressed);
                         }
                     }
@@ -1121,20 +840,22 @@ impl ApplicationHandler for StudioApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(mapped_btn) = map_winit_mouse_button(button) {
                     let pressed = state == ElementState::Pressed;
-                    if !self.state.play_mode && (!pressed || self.viewport_hovered || !egui_consumed) {
+                    if self.cursor_locked_active
+                        || !pressed
+                        || self.viewport_hovered
+                        || !egui_consumed
+                    {
                         self.state.input.on_mouse_button(mapped_btn, pressed);
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if !self.state.play_mode {
-                    self.state
-                        .input
-                        .on_cursor_moved(position.x as f32, position.y as f32);
-                }
+                self.state
+                    .input
+                    .on_cursor_moved(position.x as f32, position.y as f32);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.state.play_mode && (self.viewport_hovered || !egui_consumed) {
+                if self.cursor_locked_active || self.viewport_hovered || !egui_consumed {
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 32.0,
@@ -1143,7 +864,7 @@ impl ApplicationHandler for StudioApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.render_and_present_editor();
+                self.render_and_present();
             }
             _ => {}
         }
@@ -1160,13 +881,9 @@ impl ApplicationHandler for StudioApp {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.sync_play_window(event_loop);
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
-        }
-        if let Some(pw) = &self.play_window {
-            pw.window.request_redraw();
         }
     }
 }
